@@ -31,6 +31,7 @@ from .realm import (
     billing_paths,
     chat_base,
     chat_paths,
+    cli_ua,
     device_token_for,
     headers as realm_headers,
     realm_of,
@@ -154,7 +155,13 @@ def _refresh_retry_after(resp: httpx.Response) -> int:
 @asynccontextmanager
 async def _risk_checked_client(client, auth: dict):
     from . import accountrisk
-    if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+    uid = str(auth.get('uid') or '')
+    directory = auth['_risk_auth_dir']
+    # 分组账号池的账号不在上游实例里，查 /status 会把默认池数据带进来；
+    # 这类调用方标记 _risk_cached，只读本端风险表。
+    paused = (accountrisk.paused_cached(uid, directory)
+              if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+    if paused:
         raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
     async with client as active:
         yield active
@@ -443,6 +450,48 @@ def _safe_auth_path(filename: str, auth_dir: Path | None = None) -> Path:
     return (auth_dir or config.AUTH_DIR) / filename
 
 
+def find_auth_file_for_uid(uid: str, auth_dir: Path | None = None) -> Path | None:
+    """按 **uid** 找出该账号已经存在的凭证文件（任意合规文件名），找不到返回 None。
+
+    为什么不能只认「`workbuddy-<uid>.json` 这一个名字」：上游是按 **uid** 建池的
+    （`SyncToDir` 里 `seen[a.UID]`，同 uid 后读到的覆盖先读到的），而面板是按
+    **文件**列的。两者只有在「一个 uid 恰好一个文件」时才等价。
+
+    当目录里已经有该 uid 的另一份文件（旧版本命名、手工放进来的
+    `workbuddy_new.json` 之类），`write_auth_file` 若仍按规范名新建一份，就会
+    出现**同 uid 两份文件**：
+
+      · 面板多出一行幽灵账号（其中一行带着旧凭证，永远显示旧的失败状态）；
+      · 上游按文件名排序后只认其中一份 —— 新写的那份若排在前面，就会被后面的
+        旧文件覆盖，于是「重登成功了，凭证却还是旧的」，账号继续 401、继续被
+        系统禁用，**在重登队列里怎么都清不掉**。
+
+    这正是「同一账号在『添加账户』与『重登』两条路上表现不一致」的来源：结果
+    取决于目录里那份文件叫什么名字。写入前先按 uid 找文件，把两条路收敛成一条。
+
+    `.json.disabled`（面板的「临时停用」标记）也参与匹配，但**排在后面**：
+    在线文件优先；只有在没有在线文件时才认改名后的那份 —— 否则「重登一个被面板
+    停用的账号」会在旁边新建一份在线副本，等于绕过用户自己的停用意图。
+    """
+    uid = str(uid or '').strip()
+    if not uid:
+        return None
+    base = auth_dir or config.AUTH_DIR
+    if not base.is_dir():
+        return None
+    candidates = (sorted(base.glob('workbuddy*.json'))
+                  + sorted(base.glob('workbuddy*.json.disabled')))
+    for path in candidates:
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:  # noqa: BLE001 —— 坏文件不参与匹配，交给上层按规范名写
+            continue
+        acct = (raw.get('account') if isinstance(raw, dict) else None) or {}
+        if isinstance(acct, dict) and str(acct.get('uid') or '') == uid:
+            return path
+    return None
+
+
 def write_auth_file(account: dict, auth_dir: Path | None = None,
                     *, allow_overwrite: bool = True) -> tuple[str, bool]:
     """严格按 workbuddy2api 的嵌套结构落盘，返回 (文件名, 是否覆盖)。
@@ -467,7 +516,10 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         raise ValueError(f'账号 uid 形态异常，已拒绝写入（{uid[:40]!r}）')
     base = auth_dir or config.AUTH_DIR
     base.mkdir(parents=True, exist_ok=True)
-    target = base / f'workbuddy-{uid}.json'
+    # 先找「这个 uid 已经有的那份文件」：重登/重新导入要**就地改写**，不能在旁边
+    # 再建一份规范名的新文件（同 uid 两份文件会让上游读哪份变成文件名排序的
+    # 运气问题，见 find_auth_file_for_uid 的说明）。
+    target = find_auth_file_for_uid(uid, base) or (base / f'workbuddy-{uid}.json')
     disabled_target = base / f'{target.name}.disabled'
     if not target.exists() and disabled_target.exists():
         target = disabled_target
@@ -483,6 +535,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         old_device_token = ''
         old_proxy = ''
         old_weight = None
+        old_skip_tasks = False
         if existed:
             try:
                 old = json.loads(target.read_text(encoding='utf-8'))
@@ -490,6 +543,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
                     old_device_token = str(old.get('device_token') or '')
                     old_proxy = str(old.get('proxy') or '')
                     old_weight = old.get('weight')
+                    old_skip_tasks = old.get('skip_tasks') is True
             except Exception:  # noqa: BLE001
                 old_device_token = ''
 
@@ -526,6 +580,13 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         if (isinstance(weight, (int, float)) and not isinstance(weight, bool)
                 and weight > 0):
             payload['weight'] = weight
+
+        # 账号级「不参与定时任务」（issue #437）：与 weight 同一套「文件没提就沿用
+        # 旧值」的语义。重登 / 覆盖导入是按响应重建整份文件，不保留它就会把用户
+        # 的「只转发、不跑任务」静默清掉，企业账号随即又开始白打 400/10001。
+        skip_tasks = account.get('skip_tasks', old_skip_tasks)
+        if skip_tasks is True:
+            payload['skip_tasks'] = True
 
         # 原子替换的完整理由见 `_atomic_write_json`（热加载读到空文件会误判账号被删）
         _atomic_write_json(target, payload)
@@ -565,7 +626,11 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     refresh = str(auth.get('refresh_token') or '').strip()
     if '_risk_auth_dir' in auth:
         from . import accountrisk
-        if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+        uid = str(auth.get('uid') or '')
+        directory = auth['_risk_auth_dir']
+        paused = (accountrisk.paused_cached(uid, directory)
+                  if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+        if paused:
             return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}
     if not refresh:
         return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}
@@ -595,9 +660,15 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if resp.status_code >= 400:
         if resp.status_code == 429:
             paused = False
+            retry_after = _refresh_retry_after(resp)
             if '_risk_auth_dir' in auth:
                 from . import accountrisk
-                paused = await accountrisk.pause_refresh(str(auth.get('uid') or ''), auth['_risk_auth_dir'], retry_after=_refresh_retry_after(resp))
+                paused = await accountrisk.pause_refresh(
+                    str(auth.get('uid') or ''),
+                    auth['_risk_auth_dir'],
+                    retry_after=retry_after,
+                    detail=f'token refresh throttled (http 429, retry_after={retry_after}s)',
+                )
             return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
                            + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
         # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
@@ -633,7 +704,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if isinstance(body.get('domain'), str) and body['domain']:
         out['domain'] = body['domain']
 
-    if '_risk_auth_dir' in auth:
+    if '_risk_auth_dir' in auth and not auth.get('_risk_cached'):
         from . import accountrisk
         await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
     when = out.get('expires_at')
@@ -872,6 +943,11 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         for item in accounts:
             if not isinstance(item, dict):
                 continue
+            # 资源点包（CapacityUnit=point，例如「Buddy AI体验版资源点包」15000）
+            # 不是对话积分，不能计入余额/到期列表（issue #534）。字段缺失时按
+            # credits 兼容旧响应。
+            if not _is_credit_package(item):
+                continue
             # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
             # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
             # 套餐会从合计里扣掉 100，而上游只把它当 0 —— 同一个账号我们显示的
@@ -984,15 +1060,20 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
         else ['/console/enterprises/personal/models']
     )
 
-    async def _probe(paths: list[str]) -> tuple[object | None, str]:
+    async def _probe(paths: list[str], *,
+                     force_cli_ua: bool = False) -> tuple[object | None, str]:
         """按候选路径顺序取第一个成功响应，返回 (data, 错误说明)。"""
         last_code = -1
+        headers = _hdr(realm, access_token, uid)
+        if force_cli_ua:
+            # /v3/config 的 UA 门禁只放行三段式 CLI UA；默认桌面单段会被 400。
+            headers['User-Agent'] = cli_ua(realm)
         try:
             async with _account_http_client(auth) as client:
                 for path in paths:
                     resp = await client.get(
                         f'{chat_base(realm)}{path}',
-                        headers=_hdr(realm, access_token, uid),
+                        headers=headers,
                     )
                     code, body = _envelope(resp)
                     last_code = code
@@ -1005,7 +1086,7 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
     # 两路并发：串行会把模型中心的等待时间翻倍，而两路互不依赖。
     ent_res, v3_res = await asyncio.gather(
         _probe(enterprise_paths),
-        _probe([V3_CONFIG_PATH]),
+        _probe([V3_CONFIG_PATH], force_cli_ua=True),
     )
     ent_data, ent_err = ent_res
     v3_data, v3_err = v3_res
@@ -1149,25 +1230,80 @@ def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], l
     return items, order
 
 
+# 非对话模型的 tag 白名单（剔除）。除上游已有的 `text-to-image`，这里补上
+# **视频 / 音频**这类「产出不是文本」的模型（issue #461）。
+#
+# 为什么必须剔：模型中心是给人**挑模型**的地方，而本网关只转发 chat 协议。
+# 列出 `kling-video-v3` 这种视频模型，用户选它 → 调用必然失败，且失败信息
+# 讲的是「模型不支持」，用户很难判断是网关的问题还是模型本身不能这么用。
+# 这与 `text-to-image` 是同一类问题，只是当初只想到图片。
+_NON_CHAT_TAGS = frozenset({
+    'text-to-image',
+    'text-to-video',
+    'image-to-video',
+    'image-to-image',
+    'text-to-speech',
+    'text-to-audio',
+    'video-generation',
+    'audio-generation',
+    # 保留字，防上游将来用更宽的名字
+    'video',
+    'audio',
+})
+
+# id 里出现这些**完整片段**即视为非对话模型。
+#
+# 刻意收得紧一点：只要裸的 `video` 会把「视频理解」这类**多模态对话**模型也剔掉
+# （它们能读视频、但产出仍是文本，是能用的）。所以只认「生成类」的组合形态。
+_NON_CHAT_ID_MARKERS = (
+    '-video-',          # kling-video-v3 / minimax-video-h3 这类
+    'video-gen',
+    '-tts', 'tts-',
+    'text-to-image', 'image-to-video', 'image-to-image',
+    '-audio-gen', 'audio-gen-',
+)
+# 以这些**结尾**的也剔：`hunyuan-video` 这种没有后缀版本号，上面那组片段匹配不到。
+# 单独一组而不是塞进上面，是因为「结尾」比「片段」更强——`xxx-video` 一定是视频
+# 模型，而 `video-xxx` 可能是视频理解。
+_NON_CHAT_ID_SUFFIXES = ('-video', '-tts', '-audio')
+
+
+# 明确是**多模态对话**的 id 片段：能读图/视频/音频，但产出仍是文本，是可用的。
+# 先于 `_NON_CHAT_ID_MARKERS` 判定 —— 否则 `xxx-video-understanding` 这种会被
+# 视频规则误伤。宁可漏剔一个，也别剔掉用户能用的模型。
+_CHAT_MULTIMODAL_MARKERS = ('understanding', '-vl', 'vl-', 'vision', 'multimodal', 'omni')
+
+
 def _non_chat_model(mid: str, max_output_tokens: int, tags: list) -> bool:
     """是否非对话模型（应从可选列表里剔除）。
 
-    镜像上游 nonChatModel（2026-09-14 新增，来源 harness buddy.ts:547-555）。
-    三类：
+    镜像上游 nonChatModel（2026-09-14 新增，来源 harness buddy.ts:547-555），
+    并在其上补了视频/音频（issue #461）：
       * id 前缀 `nes-` / `completion-` / `codewise-`：嵌入 / 补全 / 代码专用，
         选了会报 `code=11102`；
       * `maxOutputTokens <= 256`：输出上限过小，属 tiny 非对话模型；
-      * tags 含 `text-to-image`：图片生成，不是本网关用途。
+      * tags 命中 `_NON_CHAT_TAGS`（图片 / 视频 / 音频生成）；
+      * id 里带生成类片段（视频模型的命名没有统一前缀，见上）。
 
     为什么要跟：模型中心是给用户**挑模型**的地方，列出选不了的东西
     等于制造一次必然失败的尝试。
+
+    ⚠️ 只在国内版生效（调用方按 `realm != GLOBAL` 判定）：那套规则源自国内版
+    harness，套到国际版会重犯「用国内版口径裁剪国际版」的错误。
     """
     low = (mid or '').strip().lower()
     if low.startswith(('nes-', 'completion-', 'codewise-')):
         return True
     if 0 < max_output_tokens <= 256:
         return True
-    return any(str(t) == 'text-to-image' for t in tags)
+    if any(str(t).strip().lower() in _NON_CHAT_TAGS for t in tags):
+        return True
+    # 多模态**对话**优先放行：它们读视频/图片但产出文本，剔掉就是误伤
+    if any(marker in low for marker in _CHAT_MULTIMODAL_MARKERS):
+        return False
+    if any(low.endswith(suffix) for suffix in _NON_CHAT_ID_SUFFIXES):
+        return True
+    return any(marker in low for marker in _NON_CHAT_ID_MARKERS)
 
 
 def _as_int(v: object) -> int:
@@ -1209,6 +1345,20 @@ def _num(item: dict, key: str) -> float:
 def _round_credits(v: float) -> int | float:
     """积分的对外形态：整数去掉小数尾（1000.0 → 1000），否则保留两位。"""
     return int(v) if float(v).is_integer() else round(float(v), 2)
+
+
+def _is_credit_package(item: dict) -> bool:
+    """该套餐是否是对话积分（CapacityUnit=credits）。
+
+    腾讯账单里混着「资源点包」：CapacityUnit/OriginUnit 是 `point`，属于云服务
+    资源点，不是对话积分（issue #534：15000 资源点包被算进余额，17100 vs 实际
+    2100）。只认 credits；字段缺失/为空按 credits 兼容旧响应与测试夹具。
+    """
+    unit = (item.get('CapacityUnit') or item.get('capacityUnit')
+            or item.get('OriginUnit') or item.get('originUnit'))
+    if not isinstance(unit, str) or not unit.strip():
+        return True
+    return unit.strip().lower() in ('credits', 'credit')
 
 
 def _package_remain(item: dict) -> float:
@@ -1703,3 +1853,215 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'领取 trial 异常: {err_text(exc)}'
+
+
+def build_chat_headers_for_account(
+    auth: dict,
+    *,
+    conversation_id: str = '',
+    request_id: str = '',
+    trace_id: str | None = None,
+) -> tuple[Realm, str, dict]:
+    """构造单账号直连腾讯对话接口的完整请求头，返回 `(realm, base_url, headers)`。
+
+    与 `probe_account` 共用同一套官方客户端指纹与身份头规范（Origin / Referer / UA /
+    X-User-Id / 企业与域头 / 用量归因头 / X-Device-Token / 会话头族），确保分组账号池
+    出站流量与上游网关保持完全一致的协议形态。
+    """
+    realm = realm_of(auth)
+    access_token = str(auth.get('access_token') or '')
+    uid = str(auth.get('uid') or '')
+    enterprise_id = str(auth.get('enterprise_id') or '')
+    domain = str(auth.get('domain') or '')
+    base = domain.rstrip('/') if domain.startswith('http') else chat_base(realm)
+
+    headers = _hdr(realm, access_token, uid)
+    headers['Accept'] = 'application/json, text/event-stream'
+    headers['X-User-Id' if uid else 'X-No-User-Id'] = uid or '1'
+    if realm == GLOBAL:
+        headers['X-No-Enterprise-Id'] = '1'
+        headers['X-Domain'] = 'www.workbuddy.ai'
+    else:
+        headers['X-Enterprise-Id' if enterprise_id else 'X-No-Enterprise-Id'] = enterprise_id or '1'
+        headers['X-Domain' if domain else 'X-No-Department-Info'] = domain or '1'
+    headers['X-Product'] = 'SaaS'
+    headers.update(attribution_headers())
+    dt = device_token_for(auth)
+    if dt:
+        headers['X-Device-Token'] = dt
+    headers.update({
+        'X-Conversation-ID': conversation_id or uuid.uuid4().hex,
+        'X-Conversation-Request-ID': request_id or uuid.uuid4().hex,
+        'X-Conversation-Message-ID': uuid.uuid4().hex,
+        'X-Root-Request-ID': uuid.uuid4().hex,
+        'X-Trace-ID': trace_id or uuid.uuid4().hex,
+    })
+    return realm, base, headers
+
+
+def aggregate_chat_sse(
+    raw_sse: bytes,
+    fallback_model: str = '',
+) -> tuple[dict | None, dict | None]:
+    """将腾讯对话接口返回的 SSE 字节流聚合为标准 OpenAI 非流式 `chat.completion` 对象。
+
+    返回 `(completion_dict, error_dict)`：
+      · 正常收尾：`(completion_dict, None)`；
+      · 流内返回业务错误或空流：`(None, {'code': ..., 'message': ...})`。
+    """
+    text = raw_sse.decode('utf-8', errors='replace')
+    resp_id = ''
+    created = int(time.time())
+    model = fallback_model
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_by_idx: dict[int, dict] = {}
+    tool_id_slot: dict[str, int] = {}
+    finish_reason: str | None = None
+    usage: dict = {}
+    valid_frames = 0
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if not payload:
+            continue
+        if payload == '[DONE]':
+            break
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        if event.get('error') and not event.get('choices'):
+            err = event['error']
+            if isinstance(err, dict):
+                msg = str(err.get('message') or err.get('msg') or err)
+                code = err.get('code')
+                try:
+                    nested = json.loads(msg)
+                    if isinstance(nested, dict):
+                        code = nested.get('code', code)
+                        msg = str(nested.get('msg') or nested.get('message') or msg)
+                except ValueError:
+                    pass
+                partial = bool(content_parts or reasoning_parts or tool_by_idx)
+                return None, {'code': code, 'message': msg, 'raw': payload,
+                              'partial': partial}
+            return None, {'code': None, 'message': str(err), 'raw': payload,
+                          'partial': bool(content_parts or reasoning_parts or tool_by_idx)}
+
+        if event.get('code') not in (None, 0, 200) and not event.get('choices'):
+            return None, {
+                'code': event.get('code'),
+                'message': str(event.get('msg') or event.get('message') or payload),
+                'raw': payload,
+                # 已经产出过内容/工具调用的流再报错：不能换号重试，否则同一请求
+                # 会在两个账号上各生成一次，客户端只收到后者（双计费）。
+                'partial': bool(content_parts or reasoning_parts or tool_by_idx),
+            }
+
+        valid_frames += 1
+        if isinstance(event.get('id'), str) and event['id']:
+            resp_id = event['id']
+        if isinstance(event.get('created'), int) and event['created'] > 0:
+            created = event['created']
+        if isinstance(event.get('model'), str) and event['model']:
+            model = event['model']
+        if isinstance(event.get('usage'), dict):
+            usage.update(event['usage'])
+
+        choices = event.get('choices')
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get('finish_reason'):
+            finish_reason = str(choice['finish_reason'])
+        delta = choice.get('delta') or choice.get('message') or {}
+        if not isinstance(delta, dict):
+            continue
+        c_piece = delta.get('content')
+        if isinstance(c_piece, str) and c_piece:
+            content_parts.append(c_piece)
+        r_piece = delta.get('reasoning_content')
+        if isinstance(r_piece, str) and r_piece:
+            reasoning_parts.append(r_piece)
+
+        for tc in delta.get('tool_calls') or []:
+            if not isinstance(tc, dict):
+                continue
+            # 腾讯偶尔省略 index。此时按 id 归槽；同一调用的后续参数帧通常
+            # 只带 index、不带 id，所以已有 id 映射优先。都没有时沿用最后
+            # 一个槽位（参数续传），避免把多个调用错误合并/拆开。
+            raw_idx = tc.get('index')
+            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                idx = raw_idx
+            elif isinstance(raw_idx, str) and raw_idx.strip().isdigit():
+                idx = int(raw_idx.strip())
+            else:
+                tc_id = str(tc.get('id') or '').strip()
+                if tc_id and tc_id in tool_id_slot:
+                    idx = tool_id_slot[tc_id]
+                elif tc_id:
+                    idx = len(tool_by_idx)
+                    tool_id_slot[tc_id] = idx
+                elif tool_by_idx:
+                    idx = max(tool_by_idx)
+                else:
+                    idx = 0
+            slot = tool_by_idx.setdefault(idx, {
+                'id': '',
+                'type': 'function',
+                'function': {'name': '', 'arguments': ''},
+            })
+            if isinstance(tc.get('id'), str) and tc['id']:
+                slot['id'] = tc['id']
+            if isinstance(tc.get('type'), str) and tc['type']:
+                slot['type'] = tc['type']
+            fn = tc.get('function')
+            if isinstance(fn, dict):
+                if isinstance(fn.get('name'), str) and fn['name']:
+                    if not slot['function']['name']:
+                        slot['function']['name'] = fn['name']
+                    elif fn['name'] != slot['function']['name']:
+                        slot['function']['name'] += fn['name']
+                if isinstance(fn.get('arguments'), str) and fn['arguments']:
+                    slot['function']['arguments'] += fn['arguments']
+
+    if valid_frames == 0:
+        return None, {'code': 'empty_stream', 'message': '上游流为空（未收到有效数据帧）', 'raw': text[:500]}
+
+    message: dict = {
+        'role': 'assistant',
+        'content': ''.join(content_parts) if content_parts or not tool_by_idx else None,
+    }
+    if reasoning_parts:
+        message['reasoning_content'] = ''.join(reasoning_parts)
+    if tool_by_idx:
+        ordered = []
+        for idx in sorted(tool_by_idx):
+            item = tool_by_idx[idx]
+            if not item['id']:
+                item['id'] = f'call_{uuid.uuid4().hex[:12]}'
+            ordered.append(item)
+        message['tool_calls'] = ordered
+        if not finish_reason:
+            finish_reason = 'tool_calls'
+
+    return {
+        'id': resp_id or f'chatcmpl-{uuid.uuid4().hex[:16]}',
+        'object': 'chat.completion',
+        'created': created,
+        'model': model or fallback_model,
+        'choices': [{
+            'index': 0,
+            'message': message,
+            'finish_reason': finish_reason or 'stop',
+        }],
+        'usage': usage,
+    }, None
+

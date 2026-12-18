@@ -20,6 +20,15 @@ export interface Account {
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /**
+   * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
+   *
+   * true = 账号**仍在号池里、照常参与转发**，但上游调度器的签到 / 保活 / 旅行 /
+   * 活跃 / 开学季 / 夜猫子等任务逐号跳过它。与「临时停用」不同：后者会把账号
+   * 摘出池子、连转发一起停掉。企业账号不支持签到（400/10001），用这个开关既
+   * 不退池、也不再让任务白打上游。
+   */
+  skip_tasks?: boolean;
   /** 该令牌签发的总时长（秒）；后端从 JWT 解出，解不出为 null */
   ttl_seconds?: number | null;
   /** 令牌签发时间（秒）≈ 最近一次刷新时间；后端从 JWT iat 解出，解不出为 null */
@@ -102,6 +111,13 @@ export interface Account {
   poolUnknown?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
+  /**
+   * 登录态被上游作废（billing 连续返回 401，issue #490）。
+   *
+   * 为 true 时后端已把 `credits` 置空（旧快照会误导），界面应显示「需重登」
+   * 而不是一个看起来正常的余额。重新登录成功或任意一次积分查询成功后自动清除。
+   */
+  needs_relogin?: boolean;
   /**
    * 本面板**主动临时停用**（issue #21）——文件名带 `.disabled` 后缀，
    * 上游的 `workbuddy*.json` glob 因此不再匹配它、不加载该账号。
@@ -488,6 +504,10 @@ export interface ApiKey {
    */
   quota_credit: number;
   used_credit: number;
+  /** 每日 token 限额：0 = 不限；与 quota 各自独立，任一超限即拒绝 */
+  daily_quota: number;
+  /** 今天（服务器本地日期）已用的 token，次日 0 点归零 */
+  daily_used_tokens: number;
   /**
    * 绑定的上游接入点（多上游 / 分组隔离）；null = 默认上游。
    *
@@ -688,6 +708,17 @@ export interface RequestLog {
    */
   first_token_ms: number | null;
   /**
+   * 首帧延迟（毫秒，issue #493）：从发起上游请求到收到第一个**带负载的
+   * `data:` 帧**。不区分 role / 推理 / 正文，与上游 TTFB 同口径。
+   * null = 未采集（非流式请求、只有保活帧与 [DONE] 的空流、或升级前的旧记录）。
+   *
+   * 与 first_token_ms 并存的原因：后者要等到首个含正文或推理的 delta，
+   * `effort=max` 推理阶段很长时两者能差上百秒。判断「建连/排队快慢」只能看
+   * 这一列，否则会把「模型想了多久」误读成「上游多久开始回话」。
+   * 注意 0 是合法值（同一秒内就回帧），判断缺失必须用 `!= null`。
+   */
+  first_frame_ms: number | null;
+  /**
    * 提示词缓存的三段 token（issue #69）：上游（腾讯）在流式末帧 usage 里给。
    * **null = 上游没给这三个字段**（老上游），与「给了 0」不是一回事——
    * 后者代表这次请求确实没命中缓存。界面据此显示「—」而不是 0%。
@@ -811,6 +842,8 @@ export interface AccountUsageRow {
   account: string;
   nickname: string;
   uid8: string;
+  /** 账号备注（#528）；空串表示未设置，界面显示「无备注」。 */
+  note: string;
   requests: number;
   tokens: number;
   credit: number;
@@ -821,6 +854,8 @@ export interface AccountModelUsageRow {
   account: string;
   nickname: string;
   uid8: string;
+  /** 账号备注（#528）；空串表示未设置，界面显示「无备注」。 */
+  note: string;
   model: string;
   requests: number;
   tokens: number;
@@ -868,6 +903,67 @@ export interface UsageBreakdown {
   throughput_samples?: number;
 }
 
+/**
+ * 实时指标（`GET /api/stats/realtime`）。
+ *
+ * 与 `StatsSummary` 那类累计值口径不同，界面上必须分组显示：
+ * `inflight` / `capacity` 是**此刻**的瞬时值（来自上游 `/status`），上游不可达时
+ * 整组缺失；`rpm_*` / `peaks` / `series` 来自本库 `request_logs`，只含已完成请求。
+ */
+export interface StatsRealtimeSeries {
+  /** 窗口长度（秒） */
+  window: number;
+  /** 每个桶多少秒 */
+  step: number;
+  /** 窗口起点（epoch 秒，已对齐到 step 的整数倍） */
+  start: number;
+  end: number;
+  /** 每个桶的请求数 */
+  rpm: number[];
+  /** 每个桶内的并发峰值 */
+  concurrency: number[];
+}
+
+export interface StatsRealtimePeaks {
+  concurrency: number;
+  rpm: number;
+  /** 参与计算的行数：0 表示这段时间没有任何已完成请求 */
+  samples: number;
+}
+
+export interface StatsRealtime {
+  /** 上游 `/status` 是否取到；false 时只有 rpm_* / peaks / series 有效 */
+  available: boolean;
+  /**
+   * 客户端在途：面板正在处理、还没把响应写完的条数（含流式全过程、含排队）。
+   * 与 `inflight`（上游槽位占用）是两个视角，界面上一个当主数字、一个当小字。
+   */
+  client_inflight?: number;
+  /** 取不到上游时的原因（直接展示，服务端文案） */
+  error?: string;
+  days: number;
+  updated_at: number;
+  /** 最近 60 秒的请求数（即「此刻的 RPM」） */
+  rpm_60: number;
+  rpm_5m: number;
+  rpm_3m: number;
+  peaks: StatsRealtimePeaks;
+  series: StatsRealtimeSeries;
+  /** 以下仅在 available 时存在 */
+  inflight?: number;
+  busy_accounts?: number;
+  accounts_total?: number;
+  /** 国内版（`cn`）账号的单账号在途上限（`pool.max_in_flight`） */
+  per_account_limit?: number;
+  /** 国际版账号的单账号在途上限（`pool.max_in_flight_global`，不是全池上限） */
+  per_account_limit_global?: number;
+  /** 全池同时在途上限 = 各账号按 realm 取上限后求和 */
+  /** 总在途上限；`null` = 不限（上游 `pool.max_in_flight` 为 0）。缺失 = 上游不可达。 */
+  capacity?: number | null;
+  full_accounts?: number;
+  healthy?: number;
+  sticky?: number;
+}
 export interface StatsSummary {
   today_requests: number;
   today_tokens: number;
@@ -942,7 +1038,7 @@ export interface IpAccessLog {
   ua: string | null;
   /**
    * 拦截原因短码（issue #33）：missing_key / invalid_key / ip_blocked /
-   * key_disabled / key_expired / quota_exhausted / credit_quota_exhausted /
+   * key_disabled / key_expired / quota_exhausted / daily_quota_exhausted / credit_quota_exhausted /
    * ip_not_allowed / too_many_ips / realm_mismatch / model_not_allowed /
    * rate_limited / key_auth_flood 等。
    *
@@ -1375,6 +1471,26 @@ export interface GithubMirror {
   presets: string[];
 }
 
+/**
+ * 网关数据面 CORS（issue #445）。
+ *
+ * 与 `WB_CORS_ORIGINS`（管理面 `/api/*`，Cookie 会话）是**两套**东西：
+ * 这里管 `/v1`、`/v2`，鉴权走 Bearer，所以允许 `*`。
+ */
+export interface GatewayCors {
+  enabled: boolean;
+  /** 来源白名单；`*` = 任意，`null` = file:// 页面的字面量来源 */
+  origins: string[];
+  /** 预检结果缓存秒数（0 = 不缓存） */
+  max_age: number;
+  /** 条数上限（超过时保存会被拒） */
+  max_origins: number;
+  /** 本配置作用的路径前缀 */
+  prefixes: string[];
+  /** 管理面来源（`WB_CORS_ORIGINS`，只读展示） */
+  admin_origins: string[];
+}
+
 /** 更新日志中的一条（level 1 = 二级缩进，作为子项展示） */
 export interface ChangelogItem {
   level: number;
@@ -1663,6 +1779,49 @@ export interface PgSyncTestResult {
   server_version?: string;
 }
 
+/* ── 数据库维护（设置 → 数据备份，issue #492 第二步）──── */
+
+/** 服务端固定统计的几张主要表；不存在时后端返回 0。 */
+export interface DatabaseTableCounts {
+  request_logs: number;
+  tap_turns: number;
+  checkin_logs: number;
+  account_risk_events: number;
+  task_logs: number;
+}
+
+/**
+ * 最近一次维护结果。`kind='prune'` 是周期清理，`kind='compact'` 是手动压缩；
+ * `ok=false` 时带 `error`（原库未被替换）。
+ */
+export interface DatabaseMaintenanceLast {
+  kind: 'prune' | 'compact' | string;
+  at: number;
+  ok: boolean;
+  before_bytes?: number;
+  after_bytes?: number;
+  saved_bytes?: number;
+  duration_ms?: number;
+  removed?: number;
+  error?: string;
+}
+
+export interface DatabaseStatus {
+  db_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  tables: DatabaseTableCounts;
+  last: DatabaseMaintenanceLast | null;
+}
+
+export interface DatabaseCompactResult {
+  ok: boolean;
+  before_bytes: number;
+  after_bytes: number;
+  saved_bytes: number;
+  duration_ms: number;
+}
+
 /* ── 页面监控（watchdog）──────────────────────────────── */
 /**
  * 监控目标。`kind` 决定「比什么」：
@@ -1915,4 +2074,193 @@ export interface PricingInfo {
   stale_after_days: number;
   aliases: Record<string, string>;
   priced_models: string[];
+}
+
+/* ── 调用抓包（Trace Tap，见 docs/api-traffic-tap.md）──────────────────
+ *
+ * 与请求日志（`RequestLog`）是两套数据：那边的每一行只是**计量**，
+ * 这里的每一行是**证据** —— 完整请求体、完整响应、重建后的模型输出。
+ */
+
+/** 抓包开关与容量。 */
+export interface TapConfig {
+  enabled: boolean;
+  /** 单条请求/响应的存储上限（字节），超出即截断并标记。 */
+  max_body: number;
+  /** 保留天数。 */
+  retention_days: number;
+  /** 会话数上限。 */
+  max_sessions: number;
+}
+
+export interface TapStats {
+  sessions: number;
+  turns: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  first_at: number | null;
+  last_at: number | null;
+}
+
+export interface TapConfigResponse {
+  config: TapConfig;
+  stats: TapStats;
+}
+
+/** 一次 agent 任务（按 system + 首条 user 消息的指纹归并）。 */
+export interface TapSession {
+  id: number;
+  fingerprint: string;
+  key_id: number | null;
+  key_name: string | null;
+  client: string | null;
+  /** 原始 UA。`client` 是从它派生的分类，版本号也从这里取。 */
+  client_ua?: string | null;
+  /** `main` = 一轮对话；`title` 等 = 辅助调用（会话标题生成），属于某条主会话。 */
+  kind: string;
+  /** 辅助调用所属的主会话 id。 */
+  parent_id: number | null;
+  /** 这条主会话底下挂了几次辅助调用（标题 / 压缩）。 */
+  aux_count?: number;
+  /** 客户端说的协议：chat / anthropic / responses。 */
+  protocol: string;
+  model: string | null;
+  started_at: number;
+  updated_at: number;
+  turns: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+}
+
+/** 会话里的一轮（详情列表项，不含正文）。 */
+export interface TapTurnBrief {
+  id: number;
+  seq: number;
+  ts: number;
+  status: number | null;
+  stream: boolean;
+  latency_ms: number | null;
+  first_token_ms: number | null;
+  model: string | null;
+  mapped_model: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  cache_hit_tokens: number | null;
+  cache_miss_tokens: number | null;
+  cost: number | null;
+  error: string | null;
+  truncated: boolean;
+  protocol: string | null;
+  request_bytes: number;
+  response_bytes: number;
+}
+
+export interface TapSessionDetail extends TapSession {
+  items: TapTurnBrief[];
+  /** 挂在它名下的辅助调用（点一下可跳转）。 */
+  aux?: {id: number; kind: string; ts: number; model: string | null}[];
+}
+
+/** 请求体的结构摘要（后端现算，不落库）。 */
+export interface TapTurnSummary {
+  messages: number;
+  roles: Record<string, number>;
+  tools: number;
+  system_chars: number;
+  tool_names: string[];
+}
+
+export interface TapToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+/** 流式响应重建的结果。 */
+export interface TapRecon {
+  text: string;
+  reasoning: string;
+  tool_calls: TapToolCall[];
+  finish?: string | null;
+  events?: number;
+  done?: boolean;
+}
+
+/** 一轮完整内容。 */
+export interface TapTurn extends Omit<TapTurnBrief, 'request_bytes' | 'response_bytes'> {
+  session_id: number;
+  path: string | null;
+  request: Record<string, unknown> | null;
+  /** false = 被截断或格式异常，只能看原文（`request_raw`）。 */
+  request_ok: boolean;
+  request_raw: string | null;
+  response: unknown;
+  response_ok: boolean;
+  response_raw: string | null;
+  recon: TapRecon;
+  usage: Record<string, unknown>;
+  summary: TapTurnSummary;
+
+  /* ── 两端视角 ────────────────────────────────────────────────
+   *
+   * 一次调用有两份请求、两份响应，缺哪一份都排不了「网关/转换层改了什么」：
+   *   · 请求：`request.body` 是客户端**原样**发的，`request.upstream_body`
+   *     是网关改写后发往上游的；
+   *   · 响应：`upstream_*` 是网关卡在上游与客户端中间看到的原文，
+   *     `client_*` 是客户端手里真正收到的那份。
+   *
+   * 对 Chat 协议两者相同（透传），`passthrough` 为 true。
+   */
+  upstream_response: unknown;
+  upstream_response_ok: boolean;
+  upstream_recon: TapRecon;
+  client_response: unknown;
+  client_response_ok: boolean;
+  /** 客户端视角无法解析成 JSON 时的原文（流式或已截断）。 */
+  client_response_raw: string | null;
+  client_recon: TapRecon | null;
+  passthrough: boolean;
+  client_protocol: string;
+  /** 关联键：网关发往上游时带的 X-Trace-ID（对账用）。NULL = 老记录。 */
+  trace_id?: string | null;
+}
+
+/** 两轮请求的结构化差异（claude-tap 的 diff 视图）。 */
+export interface TapDiff {
+  before: {id: number; seq: number; ts: number; model: string | null};
+  after: {id: number; seq: number; ts: number; model: string | null};
+  params: {key: string; before: string | null; after: string | null}[];
+  system: {
+    changed: boolean;
+    before_chars: number;
+    after_chars: number;
+    before: string;
+    after: string;
+  };
+  messages: {
+    before_total: number;
+    after_total: number;
+    common: number;
+    added: {index: number; role: string; preview: string; chars: number}[];
+    removed: {index: number; role: string; preview: string}[];
+    changed: {index: number; role: string; before: string; after: string}[];
+  };
+  tools: {
+    added: string[];
+    removed: string[];
+    changed: {name: string; before: string; after: string}[];
+  };
+  summary: {
+    params: number;
+    system: number;
+    added: number;
+    removed: number;
+    changed: number;
+    tools: number;
+  };
+  /**
+   * true = 两轮请求体都被截断，这次比的是**摘要**（逐条消息的角色 + 内容哈希），
+   * 而不是请求体全文 —— 截断会把两轮切在同一位置，比前缀必然「完全一致」。
+   */
+  from_digest?: boolean;
 }

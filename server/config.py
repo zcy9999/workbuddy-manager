@@ -86,6 +86,13 @@ BASE_PATH = f'/{_BASE_PATH_RAW}' if _BASE_PATH_RAW else ''
 
 # 网络
 UPSTREAM_TIMEOUT = _env_int('WB_UPSTREAM_TIMEOUT', 120)
+# 流式转发的「内容空闲」上限（秒），0 = 关闭。issue #485：
+#   `UPSTREAM_TIMEOUT` 是 httpx 的 read timeout，**每收到一个字节就重置**；
+#   而上游开着 keepalive 时，保活帧会不断把它刷新 —— 于是一条「连接还在、
+#   正文早就不产出了」的请求可以挂到十几分钟（实测 999 秒），而客户端早在
+#   600 秒就弃连了。这里按「距上一个数据帧」计时（`data:` 才算，含工具调用
+#   增量与空 delta；纯 `: keepalive` 注释不续命）。
+STREAM_IDLE_TIMEOUT = _env_int('WB_STREAM_IDLE_TIMEOUT', 120)
 TENCENT_TIMEOUT = _env_int('WB_TENCENT_TIMEOUT', 15)
 # 「全部签到」的并发上限：太低会拖到前端超时（几十个账号时），
 # 太高又容易触发腾讯风控。5 是保守且够快的取值。
@@ -125,6 +132,20 @@ TRUSTED_PROXY_CIDRS = [
 ]
 # 是否暴露 /docs、/openapi.json、/redoc。生产环境建议关闭（默认关闭）。
 ENABLE_DOCS = _env('WB_ENABLE_DOCS', '0') == '1'
+
+# 静态前端产物（JS/CSS）未压缩时首屏可达 2 MB 量级，公网带宽有限（轻量服务器
+# 常见 3~6 Mbps）时表现为「页面很卡」。开启后文本类资源通常压到 25%~35%，
+# 实测首屏 1.98 MB -> 0.65 MB。
+#
+# 安全前提：Starlette 的 GZipMiddleware **内置跳过** `text/event-stream`，
+# 因此 /v1 的 SSE 流式响应不会被缓冲或改写（已实测验证：24 个 data 帧完整、
+# 含 [DONE]、无 content-encoding）。CPU 开销可忽略（压缩发生在静态资源首次
+# 命中，且 Etag 命中时浏览器直接续用缓存）。
+#
+# 需要关掉时设 WB_GZIP_ENABLED=0。
+GZIP_ENABLED = _env_bool('WB_GZIP_ENABLED', True)
+# 小于这个字节数的响应不压（避免给极小的 JSON / 错误体反而增大体积）。
+GZIP_MIN_SIZE = max(512, _env_int('WB_GZIP_MIN_SIZE', 1024))
 # 入站访问日志（安全页的「IP 访问日志」）是否记录**放行**的请求。
 #
 # 默认关闭：那张表的用途是安全审计（谁在扫我、谁被挡了），记全量会把信号淹没。
@@ -134,6 +155,17 @@ ENABLE_DOCS = _env('WB_ENABLE_DOCS', '0') == '1'
 #
 # 需要核对「某个 IP 到底来过什么」时临时设 1 恢复全量记录。
 AUDIT_ALL_ACCESS = _env('WB_AUDIT_ALL_ACCESS', '0') == '1'
+# uvicorn 的逐请求 access log（容器 stdout 里 `INFO: 1.2.3.4 - "GET /..." 200`）。
+#
+# 默认关闭：容器日志会被健康检查（30s 一次）、前端轮询和静态资源请求刷屏，
+# 而真正要排查的访问信息在 DB 的两张结构化表里 —— request_logs（计量：谁、
+# 何时、用了什么账号 / 多少 token）与 ip_access_logs（安全审计：谁被拦、为什么），
+# 可在界面「请求日志 / IP 访问日志」页按条件过滤，比 stdout 逐行文本好用得多。
+# 需要临时抓包式看请求时设 WB_ACCESS_LOG=1（uvicorn.access 恢复 INFO）。
+ACCESS_LOG = _env_bool('WB_ACCESS_LOG', False)
+# 启动失败时额外打印精简的项目栈帧（默认开）。
+# 关掉只留一行异常摘要 + 修法说明，适合日志空间极紧的环境；排障时保持默认。
+STARTUP_FAILURE_STACK = _env_bool('WB_STARTUP_FAILURE_STACK', True)
 # 显式出口代理（可选，如 http://127.0.0.1:7890）。
 # 留空时所有请求都不使用任何代理：httpx 默认 trust_env=True 会读取系统/环境代理，
 # 会把内网请求（如 127.0.0.1:7863）也交给系统代理，导致连接被劫持或长时间超时。
@@ -152,6 +184,47 @@ DEFAULT_ACCOUNT_PROXY = _env('WB_DEFAULT_ACCOUNT_PROXY', '')
 # 路径可用 WB_CCSWITCH_DIR / WB_ZCODE_DIR 覆盖（非默认安装位置），
 # 见 services/keyimport.py。
 LOCAL_IMPORT_ENABLED = _env_bool('WB_LOCAL_IMPORT', False)
+
+# ── 调用抓包（Trace Tap，见 services/tap.py）──────────────────────────────
+#
+# **默认关闭**：打开后会把每一次调用的请求体（system prompt、全部历史消息、
+# 工具定义）与模型回复写进本地库。这是排障时最想要的东西，也是最该由用户
+# 自己决定开不开的东西 —— 面板不替用户做这个决定。面板里可随时开关（状态
+# 存在 settings 表），这里的值只作为**默认值**。
+TAP_ENABLED = _env_bool('WB_TAP_ENABLED', False)
+# 单条请求/响应的存储上限（字节）。超出部分截断并标记，界面按原文展示。
+# 下限 4 KiB：再小连一个 system prompt 都存不下，抓了也没有意义。
+TAP_MAX_BODY = max(4096, _env_int('WB_TAP_MAX_BODY', 512 * 1024))
+# 保留天数：抓包是排障证据，过期就该消失，否则库会无声地涨到几十 GB。
+TAP_RETENTION_DAYS = max(1, _env_int('WB_TAP_RETENTION_DAYS', 7))
+# 会话数上限：按天清理之外再加一道「条数」闸门 —— 一个高频客户端能在一天
+# 里刷出上千个会话，只按时间清理挡不住它。
+TAP_MAX_SESSIONS = max(10, _env_int('WB_TAP_MAX_SESSIONS', 300))
+
+# ── 数据库维护与保留期（issue #492）─────────────────────────────────
+#
+# 独立维护任务在启动时跑一次、之后每 6 小时跑一次（见 services/dbmaintenance.py）：
+#   · tap_turns / tap_sessions 按抓包自己的保留期清理（与抓包开关无关）；
+#   · request_logs / checkin_logs / account_risk_events 按下面的保留期清理；
+#   · 清理后做一次 WAL TRUNCATE checkpoint，让 `-wal` 不再占着空间。
+#
+# **0 = 永久保留**（只跳过时间清理；条数上限、checkpoint 等其它维护照常）。
+# 各表可单独覆盖，未设置时跟随 WB_RETENTION_DAYS。
+DB_RETENTION_DAYS = 90
+RETENTION_DAYS = max(0, _env_int('WB_RETENTION_DAYS', DB_RETENTION_DAYS))
+REQUEST_LOG_RETENTION_DAYS = max(
+    0, _env_int('WB_REQUEST_LOG_RETENTION_DAYS', RETENTION_DAYS))
+CHECKIN_LOG_RETENTION_DAYS = max(
+    0, _env_int('WB_CHECKIN_LOG_RETENTION_DAYS', RETENTION_DAYS))
+RISK_EVENT_RETENTION_DAYS = max(
+    0, _env_int('WB_RISK_EVENT_RETENTION_DAYS', RETENTION_DAYS))
+# 维护间隔（小时）：默认 6，改小只影响清理频率，不改变保留期。
+DB_MAINTENANCE_INTERVAL_HOURS = max(1, _env_int('WB_DB_MAINTENANCE_INTERVAL_HOURS', 6))
+# WAL 文件大小上限（字节）：超过后 SQLite 会在 checkpoint 时截断 `-wal`。
+# 默认 256 MiB；0 = 不限制。**不启用 auto_vacuum**：它需要一次全量 VACUUM
+# 才生效，那属于第二步（压缩/重建）的范围。
+JOURNAL_SIZE_LIMIT = max(0, _env_int('WB_JOURNAL_SIZE_LIMIT', 256 * 1024 * 1024))
+
 # 会话**总时长**上限（天）：登录后最多维持这么久，到点必须重新登录。
 #
 # 下限钳到 1 天：0（或负数）会让 cookie 的 exp 等于签发时刻，即「登录成功但
@@ -167,6 +240,13 @@ SESSION_DAYS = max(1, _env_int('WB_SESSION_DAYS', 1))
 SESSION_IDLE_HOURS = _env_int('WB_SESSION_IDLE_HOURS', 12)
 COOKIE_NAME = 'wb_session'
 SECURE_COOKIE = _env('WB_SECURE_COOKIE', 'auto')  # auto | true | false
+
+# 是否允许创建**自定义形态**的密钥（issue #447）：默认关闭。
+#
+# 关闭时只有 `wbk_` + 随机串（猜不到）；打开后可以填 `sk-xxx` 这类从别的网关
+# 迁过来的存量形态，代价是安全性取决于用户填的那串东西。默认关闭是为了让
+# 「没有任何人手动打开」的部署保持原有安全预期 —— 这是显式选择加入的能力。
+KEY_CUSTOM_ENABLED = _env_bool('WB_KEY_CUSTOM_ENABLED', False)
 
 # 允许的 CORS 来源（同源部署时留空即可）
 CORS_ORIGINS = [o for o in _env('WB_CORS_ORIGINS', '').split(',') if o]

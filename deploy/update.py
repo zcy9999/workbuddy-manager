@@ -571,6 +571,16 @@ def verify_download(archive: Path, info: dict, rep: Reporter) -> None:
 
     rep.log(f'发布包 sha256：{digest}')
     rep.log('本次未比对发布页摘要（当前走的是回退路径），只校验了下载是否完整', 'warn')
+    # 回退路径拿不到可信摘要 = 没有防篡改能力。更新器通常以 root 运行、能替换
+    # server/deploy 并重启服务，不能把「HTTPS 可用」当成唯一门槛：
+    # 默认 fail-closed，只有用户显式接受风险才继续（2026-11-28 安全审查）。
+    if os.environ.get('WB_ALLOW_UNVERIFIED_UPDATE', '').strip() != '1':
+        raise RuntimeError(
+            '❌ 本次无法从 GitHub API 取得发布包摘要，已拒绝自动安装。\n'
+            '  这通常是因为 API 被限流或网络代理拦截；稍后重试，或到 Releases 页面\n'
+            '  手动下载并核对发布说明里的 sha256 后安装。\n'
+            '  确认要跳过摘要校验（不推荐）可设置 WB_ALLOW_UNVERIFIED_UPDATE=1。'
+        )
     rep.set_integrity('none', digest)
 
 
@@ -804,6 +814,39 @@ def update_upstream(rep: Reporter) -> None:
     _clear_version_cache(rep)
 
 
+def _warn_build_resources(rep: Reporter) -> None:
+    """源码构建前的低配提示（#526）。只提示不阻断：是否继续由用户决定。
+
+    `docker compose build` 在低配机上是磁盘 IO 密集型操作，业务繁忙时可能把
+    整机 IO 打满（1.7 GiB / 普通云盘实测 95% util、await 250ms，SSH 都进不去）。
+    这里读 MemAvailable 与目标目录磁盘余量，低于经验阈值时明确建议低峰执行或
+    改用镜像模式；不自动中止——用户可能就是想现在更新。
+    """
+    try:
+        mem_kb = 0
+        for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+            if line.startswith('MemAvailable:'):
+                mem_kb = int(line.split()[1])
+                break
+        free = shutil.disk_usage(str(UPSTREAM_DIR)).free
+    except (OSError, ValueError, IndexError):
+        return
+    low_mem = bool(mem_kb) and mem_kb < 512 * 1024
+    low_disk = free < 3 * 1024 ** 3
+    if not (low_mem or low_disk):
+        return
+    parts = []
+    if low_mem:
+        parts.append(f'可用内存 {mem_kb / 1024:.0f} MB')
+    if low_disk:
+        parts.append(f'磁盘余量 {free / 1024 ** 3:.1f} GB')
+    rep.log(
+        '警告：' + '、'.join(parts) + ' 偏低。上游构建是磁盘 IO 密集型操作，'
+        '在低配机/普通云盘上可能把整机 IO 打满并拖慢面板与 SSH（#526）；'
+        '建议低峰执行，或改用镜像模式更新（只 pull 镜像，不在本机编译）。',
+        'warn')
+
+
 def rebuild_upstream(rep: Reporter) -> None:
     """预检 Dockerfile → 重建上游容器 → 等待就绪。
 
@@ -855,6 +898,7 @@ def rebuild_upstream(rep: Reporter) -> None:
     # 「配置没变」，可能直接打出 `Container workbuddy2api  Running` 而**不换容器**。
     # 于是构建出来的新镜像躺在一边，跑着的还是旧代码：界面继续提示「随包上游与
     # 本机不一致」、上游的行为也没变，而日志里看起来每一步都成功了。
+    _warn_build_resources(rep)
     before_container = _container_id(UPSTREAM_CONTAINER)
     rc, out = run(compose_cmd + ['up', '-d', '--build', '--force-recreate'], cwd=UPSTREAM_DIR, rep=rep, check=False)
     if rc != 0:

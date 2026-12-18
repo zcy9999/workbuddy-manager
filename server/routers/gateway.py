@@ -9,13 +9,14 @@ from urllib.parse import urlsplit
 import logging
 import threading
 import time
+import uuid
 
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import modelcatalog, modelmap, proxyroutes
+from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -498,7 +499,10 @@ def client_channel(ua: str | None) -> str:
         return 'unknown'
     if 'codex' in text:
         return 'codex'
-    if 'claude-code' in text or 'claude code' in text:
+    if 'claude' in text or 'anthropic' in text:
+        # UA 实际有 `claude-code/…`、`claude-cli/2.0.1 (external, cli)`、
+        # `claude_cli/…` 几种写法；早先只认前两种，于是**真正的 Claude Code CLI**
+        # 在请求日志里被记成 other（轨迹页的同类守卫实测发现）。
         return 'claude-code'
     if 'deepseek' in text or 'dsh' in text:
         return 'dsh'
@@ -595,7 +599,19 @@ def _account_expected_after_error(exc: Exception) -> bool:
     return not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, usage: dict | None = None, effort: str | None = None, account_expected: bool = True) -> None:
+def _response_account(resp: object) -> str | None:
+    """提取本端分组账号池实际选中的账号标签（远端转发响应无此属性，返回 None）。"""
+    direct = getattr(resp, 'wb_group_account', None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    hdrs = getattr(resp, 'headers', None)
+    if hdrs is None or not hasattr(hdrs, 'get'):
+        return None
+    val = hdrs.get(grouppool.GROUP_ACCOUNT_HEADER)
+    return str(val).strip() if val else None
+
+
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -608,6 +624,13 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
 
     first_token 为首字延迟（毫秒）。None 表示未采集到：非流式请求本来就没有
     中间过程，历史记录也没这个值，因此同样用 NULL 存，而不是 0。
+
+    first_frame 为首帧延迟（毫秒）：上游**第一个带负载的 `data:` 帧**到达时刻，
+    不区分 role / 推理 / 正文，与上游 TTFB 同口径。为什么单独一列——first_token
+    要等到第一个含正文或推理的 delta，`effort=max` 下推理阶段很长时两者能差上
+    百秒（2026-11-26 实测：上游 TTFB 1.48s，面板首字 125s）。只记 first_token
+    会把「上游多久开始回话」读成「模型想了多久」，排查排队/建连问题时得出相反
+    结论。保活注释帧与 `data: [DONE]` 不算首帧，见 `_has_data_frame`。
 
     注意：日志/统计属于旁路，任何异常都不能影响用户请求本身
     （曾因统计函数缺失导致流式响应在收尾阶段中断，客户端看到
@@ -650,11 +673,13 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             completion_tokens=ct,
             latency_ms=latency,
             first_token_ms=first_token,
+            first_frame_ms=first_frame,
             ua=db._clean(ua, 512),
             error=db._clean(error, 500),
             stream=1 if stream else 0,
             credit=credit,
             realm=realm,
+            account=db._clean(account, 64) if account else None,
             cache_hit_tokens=cache_hit,
             cache_miss_tokens=cache_miss,
             cache_write_tokens=cache_write,
@@ -790,6 +815,15 @@ def _key_reject_code(reason: object, is_model_list: bool) -> str:
     return code if isinstance(code, str) and code else 'key_rejected'
 
 
+def pin_key_realm_model(body: object, key: dict | None) -> None:
+    """当密钥明确限定仅国内版时，为无前缀模型补 `cn:`，防止上游跨域合池越界用到国际号。"""
+    if not isinstance(body, dict) or keysvc._norm_realm((key or {}).get('realm')) != 'cn':
+        return
+    m = body.get('model')
+    if isinstance(m, str) and m.strip() and ':' not in m:
+        body['model'] = f'cn:{m.strip()}'
+
+
 def _map_model(model: str | None) -> str | None:
     """「模型映射」查表：别名 → 真名；没命中就落到**兜底模型**（issue #173），
     两者都没有时原样返回。
@@ -911,6 +945,36 @@ def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
     return pending, saw_content
 
 
+# 首帧探测缓冲上限：正常 SSE 帧远小于它；异常上游持续发无换行大块时，
+# 超过就只保留尾部（见响应循环里的注释）。
+_FIRST_FRAME_BUF_MAX = 1 << 20
+
+
+def _has_data_frame(text: str) -> bool:
+    """这段文本里是否已经出现「带负载的 `data:` 帧」。
+
+    取帧口径与 `_scan_sse` 一致（按行切、只看 `data:` 行、跳过空 payload 与
+    `[DONE]`），区别是本函数不解析 JSON：首帧关心的是**到达时刻**，哪怕这一帧
+    只有 role 字段、甚至 JSON 还没拼完整，它确实已经到了。
+
+    为什么要排除保活与 `[DONE]`：
+
+      · SSE 注释帧（`: keepalive`）是上游在排队期间心跳用的，把第一行注释当成
+        「首帧」会让首帧延迟退化成建连延迟 —— 比 `first_token_ms` 还小，也和
+        上游 TTFB 不是一回事，面板上反而更难判断。
+      · `data: [DONE]` 只是流结束标记，不代表上游产出过任何内容；只在
+        「空流 / 只有结束标记」的请求里它才会单独出现，那种情况应当记 NULL。
+    """
+    for raw_line in text.split('\n'):
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if payload and payload != '[DONE]':
+            return True
+    return False
+
+
 # ── 密钥自查用量（issue #137）─────────────────────────────
 # 拿密钥自身鉴权、只回这把密钥自己的数字，**只读面板已记录的值、不触发任何上游请求**
 # （否则「查一下还剩多少」会变成一次真实调用，反过来加剧额度消耗与限流）。
@@ -941,13 +1005,25 @@ def key_usage(request: Request):
         _record(key, ip, '', '', 403, 0, 0, 0, ua, 'IP 被拦截', False)
         return _oai_error(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error', 'ip_blocked')
 
-    def allowance(limit: int | None, used: int | None) -> dict:
-        used_n = int(used or 0)
-        limit_n = int(limit or 0)
+    def allowance(limit, used, *, integral: bool = True) -> dict:
+        """额度三元组。**积分是小数、token 是整数**，必须分开处理（issue #450）。
+
+        历史上这里对两者都用 `int()`：`quota_credit=0.5`、`used_credit=0.04`
+        被截成 `int(0.5)=0` / `int(0.04)=0`，于是 limit 变成 None（被当成「不限」）、
+        used 恒为 0 —— 面板上明明有额度与消耗，`/v1/usage` 却一路报空。
+        """
+        if integral:
+            used_n: int | float = int(used or 0)
+            limit_n: int | float = int(limit or 0)
+        else:
+            used_n = round(float(used or 0), 6)
+            limit_n = round(float(limit or 0), 6)
         return {
             'used': used_n,
             'limit': limit_n or None,          # None = 不限制
-            'remaining': max(0, limit_n - used_n) if limit_n else None,
+            'remaining': (max(0, limit_n - used_n) if limit_n else None)
+                         if integral else
+                         (round(max(0.0, limit_n - used_n), 6) if limit_n else None),
         }
 
     now = int(time.time())
@@ -969,7 +1045,10 @@ def key_usage(request: Request):
             'models': list(key.get('models') or []),
         },
         'tokens': allowance(key.get('quota'), key.get('used_tokens')),
-        'credits': allowance(key.get('quota_credit'), key.get('used_credit')),
+        # 积分是**小数**（0.04 这类），按整数转型会被截成 0（issue #450）
+        'credits': allowance(key.get('quota_credit'), key.get('used_credit'), integral=False),
+        # 今日 token（本地日期，次日 0 点恢复）；limit 为 None = 不限
+        'daily_tokens': allowance(key.get('daily_quota'), key.get('daily_used_tokens')),
         'last_used_at': int(key.get('last_used_at') or 0),
         # 这几个数字是面板**已记录**的值，读取时刻即 snapshot_at；不是向上游现问的。
         'snapshot_at': now,
@@ -994,7 +1073,7 @@ async def list_models(request: Request):
         return upstream_err
     started = time.time()
     try:
-        async with config.http_client(30, connect=3) as client:
+        async with grouppool.upstream_client(upstream, 30, connect=3) as client:
             resp = await client.get(f'{upstream["base_url"]}/v1/models',
                                     headers=_upstream_headers(upstream))
         latency = int((time.time() - started) * 1000)
@@ -1003,7 +1082,9 @@ async def list_models(request: Request):
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
         # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。
-        payload = await _drop_models_outside_catalog(payload, key)
+        # 同址账号分组已由本组账号直连腾讯拉取实时目录，不再读取默认分组目录。
+        if not upstreamsvc.uses_local_group_pool(upstream):
+            payload = await _drop_models_outside_catalog(payload, key)
         # 能力字段兜底（issue #211）：随包上游的版本可能比面板旧 —— 补丁只在上游
         # 侧时，下游经面板拿到的清单仍缺字段，客户端会整条跳过模型。
         payload = _listing_compat_models(payload)
@@ -1294,6 +1375,11 @@ async def _chat(request: Request, upstream_path: str):
     body, err = await _read_json_body(request)
     if err:
         return err
+    # 客户端原样发出的那份请求体：**在任何改写之前**深拷贝。
+    # 后面的模型映射、max_tokens 钳制、图片归一、stream_options 注入都会就地
+    # 改动 `body`，改完就再也拿不到「客户端到底发了什么」——而抓包页的
+    # 「客户端视角」正是要看这一份，和网关改写后的那份对着看。
+    client_body = tap_svc.snapshot(body)
 
     requested_model = body.get('model') if isinstance(body, dict) else None
     # model 必须是字符串：非字符串（对象/数组/数字）会让后面的 _map_model 与
@@ -1310,6 +1396,7 @@ async def _chat(request: Request, upstream_path: str):
 
     if mapped:
         body['model'] = mapped
+    pin_key_realm_model(body, key)
 
     # 越界的 max_tokens 会被上游包装成 503（见 clamp_max_tokens 的说明），
     # 鉴权后、转发前压回上限。
@@ -1340,12 +1427,22 @@ async def _chat(request: Request, upstream_path: str):
     if upstream_err:
         return upstream_err
     url = f'{upstream["base_url"]}{upstream_path}'
+    # 转发头只构造一次：既给 httpx，也给抓包（「网关发了什么请求头」是双视角的
+    # 一半，另一处再造一份就可能与真正发出去的不一致）。
+    up_headers = _upstream_headers(upstream)
+    # 关联键：上游开启出站转储后，会把「它发往腾讯」的请求 / 响应按这个头落两行，
+    # 管理端的「腾讯视角」据此精确对回这一轮（不靠时间窗猜）。
+    # 关联键只服务抓包：关闭时不发这个头，交给上游自己按会话生成 32 位 ID。
+    # 开着时也用 32 位 hex（与上游/官方客户端同形），16 位会改变出站头的形状。
+    trace_id = uuid.uuid4().hex if tap_svc.enabled() else None
+    if trace_id:
+        up_headers['X-Trace-ID'] = trace_id
     started = time.time()
 
     if not stream:
         try:
-            async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
-                resp = await client.post(url, json=body, headers=_upstream_headers(upstream))
+            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+                resp = await client.post(url, json=body, headers=up_headers)
             latency = int((time.time() - started) * 1000)
             usage = {}
             try:
@@ -1366,6 +1463,16 @@ async def _chat(request: Request, upstream_path: str):
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
+                account=_response_account(resp),
+            )
+            # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
+            # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=upstream_path, protocol='chat', status=rec_status,
+                latency_ms=latency, stream=False, payload=data, usage=usage,
+                error=error, upstream_body=body, upstream_headers=up_headers,
+                trace_id=trace_id,
             )
             if missing is not None:
                 return JSONResponse(missing, status_code=404)
@@ -1381,12 +1488,18 @@ async def _chat(request: Request, upstream_path: str):
             latency = int((time.time() - started) * 1000)
             _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
                     account_expected=_account_expected_after_error(exc))
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=upstream_path, protocol='chat', status=502, latency_ms=latency,
+                stream=False, error=str(exc), upstream_body=body,
+                upstream_headers=up_headers, trace_id=trace_id,
+            )
             return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
     # 流式转发
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
-        req = client.build_request('POST', url, json=body, headers=_upstream_headers(upstream))
+        req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
@@ -1397,6 +1510,7 @@ async def _chat(request: Request, upstream_path: str):
 
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
+    picked_account = _response_account(resp)
 
     # 上游的 4xx/5xx 不是 SSE（正文是一小段 JSON），原先按流原样透传：客户端
     # 拿不到 Retry-After，11102 也只能以 503 出现。这里读完整段错误体后按 JSON
@@ -1414,7 +1528,7 @@ async def _chat(request: Request, upstream_path: str):
         missing = _model_missing_body(payload, text) if status_code >= 500 else None
         rec_status = 404 if missing is not None else status_code
         _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
-                latency, ua, text[:500], True, effort=effort)
+                latency, ua, text[:500], True, effort=effort, account=picked_account)
         if missing is not None:
             return JSONResponse(missing, status_code=404)
         headers = _retry_after_header(
@@ -1424,6 +1538,10 @@ async def _chat(request: Request, upstream_path: str):
         return JSONResponse({'error': {'message': text[:1000], 'type': 'api_error'}},
                             status_code=status_code, headers=headers)
 
+    # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
+    # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
+    raw_stream = tap_svc.RawStream()
+
     async def generator():
         usage: dict = {}
         pending = ''
@@ -1431,10 +1549,63 @@ async def _chat(request: Request, upstream_path: str):
         # 首字延迟：只记一次，取「首个含正文的 delta」到达时刻。
         # 注意起点含建连 + 上游排队 + 模型开始思考，这正是「上游多久开始回话」。
         first_token_ms: int | None = None
+        # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
+        # 与上面的首字分开记，见 `_record` 的注释。
+        first_frame_ms: int | None = None
+        # `aiter_bytes` 不保证按行/按帧切块，`data:` 可能被 chunk 边界切开，
+        # 所以留一段跨块残片再判定。判定成功后清空，不再累积；未成功时只保留
+        # 最后一行 —— 纯保活流会一直发 `: keepalive`，不能让缓冲无限长。
+        first_frame_buf = ''
+        # 内容空闲看门狗（issue #485）：按「距上一个**数据帧**」计时，保活帧
+        # （`: keepalive` 这类 SSE 注释）不续命。
+        #
+        # 为什么按数据帧而不是按「正文 delta」：长工具调用（例如生成一个大文件）
+        # 可能连续几分钟只有工具调用增量、没有正文；按正文判会把这类合法请求
+        # 误杀。任何 `data:` 事件都说明上游还在产出，只有纯保活才算空闲。
+        #
+        # 用 monotonic，避免系统时间被 NTP 回拨时把计时器直接跳过。
+        idle_limit = config.STREAM_IDLE_TIMEOUT
+        last_activity_at = time.monotonic()
         try:
             async for chunk in resp.aiter_bytes():
+                # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
+                # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
+                if await request.is_disconnected():
+                    error_text = 'client disconnected'
+                    break
+                piece = chunk.decode('utf-8', errors='ignore')
+                raw_stream.feed(piece)
+                # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
+                # （各自独立的变量，一个记「首次到达」，一个记「最近活跃」）。
+                # 顺序上放在活跃度判定之前：这一块若就是首帧，它的时刻要在
+                # 同一块内先落定，与看门狗是否续命无关。
+                if first_frame_ms is None:
+                    first_frame_buf += piece
+                    if _has_data_frame(first_frame_buf):
+                        first_frame_ms = int((time.time() - started) * 1000)
+                        first_frame_buf = ''
+                    elif '\n' in first_frame_buf:
+                        first_frame_buf = first_frame_buf.rsplit('\n', 1)[1]
+                    elif len(first_frame_buf) > _FIRST_FRAME_BUF_MAX:
+                        # 异常上游持续发无换行的大块：别让缓冲区无限增长，
+                        # 也别每块都全量重扫（O(n²)）。保留尾部仍有机会命中。
+                        first_frame_buf = first_frame_buf[-4096:]
+                if 'data:' in piece:
+                    last_activity_at = time.monotonic()
+                if idle_limit > 0 and time.monotonic() - last_activity_at > idle_limit:
+                    # 连接还活着、保活帧还在来，但正文/工具调用已经停了这么久。
+                    # 继续挂着只会一直占住上游并发名额，客户端那边也只会表现为
+                    # 「毫无响应」。
+                    #
+                    # 这里**只断开、不注入错误帧**：转发热路径必须原样透传上游
+                    # chunk（`test_gateway_source_does_not_rewrite_sse` 守着这条），
+                    # 网关自己构造 SSE 帧会引入重编码与兼容风险。截断由客户端按
+                    # 「流未正常结束」处理，原因写进 request_logs.error。
+                    error_text = ('upstream idle for %ds without content'
+                                  % idle_limit)
+                    break
                 if status_code >= 400:
-                    pending += chunk.decode('utf-8', errors='ignore')
+                    pending += piece
                     # 有数据就留一份：早先要等到 4000 字节才取，而上游的错误体
                     # 通常只有几百字节 → error_text 恒为空，**错误被静默丢弃**：
                     # 客户端看得到（原样透传），管理端日志却什么都不记，用户来问
@@ -1443,7 +1614,7 @@ async def _chat(request: Request, upstream_path: str):
                         error_text = pending[:500]
                     yield chunk
                     continue
-                pending += chunk.decode('utf-8', errors='ignore')
+                pending += piece
                 pending, saw_content = _scan_sse(pending, usage)
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
@@ -1457,7 +1628,15 @@ async def _chat(request: Request, upstream_path: str):
             _record(
                 key, ip, requested_model or '', mapped or '', status_code, pt, ct,
                 latency, ua, error_text, True, usage=usage,
-                first_token=first_token_ms, effort=effort,
+                first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
+                account=picked_account,
+            )
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path=upstream_path, protocol='chat', status=status_code,
+                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                text=raw_stream.text(), usage=usage, error=error_text,
+                upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
             )
 
     return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
@@ -1489,3 +1668,144 @@ async def gateway_health() -> dict:
     except Exception:  # noqa: BLE001
         # 不回异常详情：那会暴露上游地址与网络拓扑
         return {'service': 'workbuddy-manager', 'upstream_ok': False}
+
+
+# ── agenttool web search 透传（/v1/tools/search）────────────────
+# 把下游的 web_search 请求原样转发到上游网关的 agenttool 搜索端点
+# （workbuddy2api 0057-web-search-tool.patch：账号池轮转 + 15001 配额冷却）。
+#
+# 为什么加这条路由：DSH 的 web-search-workbuddy 插件用**同一把密钥**既调模型
+# （/v1/chat/completions）又调搜索——密钥体系一把钥匙走全部数据面，搜索不该
+# 另立凭证。manager 在这里只做：鉴权（_authorize）→ 按密钥解析上游
+# （_upstream_for，多分组隔离语义与 chat 一致）→ 换上游 api_key 转发 → 记账。
+#
+# 协议是「透传」不是「翻译」：上游的信封（code/results/total_results/…）原样
+# 回给客户端，非 15001 的业务码也原样透传——过滤语义由调用方决定（与 chat 的
+# error-passthrough 同哲学）。请求体同理：只校验已知参数，不改写、不删字段，
+# 未知字段也原样放行（兼容后续 agenttool 参数扩展）。
+SEARCH_UPSTREAM_PATH = '/v1/tools/search'
+
+# agenttool/v1/search 支持的全部可选参数（0057 网关 toolSearchRequest 同款）。
+# freshness：d1=一天内 / m1=一月内 / y1=一年内；空串等同不传。
+SEARCH_FRESHNESS_VALUES = ('', 'd1', 'm1', 'y1')
+SEARCH_MAX_RESULTS_BOUND = 20
+
+
+def _validate_search_params(body: object) -> str | None:
+    """校验 /v1/tools/search 的入站参数，返回错误描述；None 表示合法。
+
+    只校验、不改写 body：校验通过后 body 原样转发给 0057 网关，由网关负责
+    max_results 兜底、blocked_domains 拼 `-site:` 进 query、以及 agenttool
+    上游请求体的组装。非法参数在 manager 层早失败，不消耗账号池搜索配额。
+    """
+    if not isinstance(body, dict):
+        return '请求体必须是 JSON 对象'
+    if not isinstance(body.get('query'), str):
+        return 'query 必须是字符串'
+    if 'type' in body and body['type'] != 'text2text':
+        return 'type 必须是 "text2text"'
+    if 'max_results' in body:
+        value = body['max_results']
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= SEARCH_MAX_RESULTS_BOUND:
+            return f'max_results 必须是 1..{SEARCH_MAX_RESULTS_BOUND} 的整数'
+    for key in ('allowed_domains', 'blocked_domains'):
+        if key in body:
+            value = body[key]
+            if not isinstance(value, list) or any(not isinstance(d, str) for d in value):
+                return f'{key} 必须是字符串数组'
+    if 'freshness' in body:
+        value = body['freshness']
+        if not isinstance(value, str) or value not in SEARCH_FRESHNESS_VALUES:
+            return 'freshness 必须是 d1 | m1 | y1'
+    return None
+
+
+@router.post('/v1/tools/search')
+async def tools_search(request: Request):
+    ip = iputil.client_ip(request)
+    ua = request.headers.get('user-agent')
+    path = request.url.path
+    # 入站鉴权与 chat 同管线（wbk_ 密钥 / IP 规则 / 频控）。搜索没有模型维度，
+    # 因此走 is_model_list=True 口径（与 /v1/models 同理）：版本归属与模型白名单
+    # 在这种「不带 model 的数据面调用」上不拦——拦了会让限定版本的密钥连搜索都
+    # 用不了；真正的隔离由上游网关的账号池把关（realm 由上游按账号侧决定）。
+    key, ip, err = _authorize(request, None, is_model_list=True)
+    if err:
+        return err
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是合法 JSON', False,
+                account_expected=False)
+        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
+
+    if not isinstance(body, dict):
+        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是 JSON 对象', False,
+                account_expected=False)
+        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
+
+    query = str(body.get('query') or '').strip()
+    if not isinstance(body.get('query'), str) or not query:
+        _record(key, ip, '', '', 400, 0, 0, 0, ua, 'query 为空或非字符串', False,
+                account_expected=False)
+        return _oai_error('query 不能为空且必须是字符串', 400, 'invalid_request_error', 'empty_query')
+
+    # agenttool 全参数入站校验（type / max_results / allowed_domains /
+    # blocked_domains / freshness）。合法 body 原样转发，不重命名、不删字段。
+    param_error = _validate_search_params(body)
+    if param_error:
+        _record(key, ip, '', '', 400, 0, 0, 0, ua, f'搜索参数非法: {param_error}', False,
+                account_expected=False)
+        return _oai_error(param_error, 400, 'invalid_request_error', 'invalid_search_params')
+
+    upstream, upstream_err = _upstream_for(key, ip=ip, model='', mapped='', ua=ua)
+    if upstream_err:
+        return upstream_err
+    url = f'{upstream["base_url"]}{SEARCH_UPSTREAM_PATH}'
+    up_headers = _upstream_headers(upstream)
+    # 出站转储关联键：与 chat 同协议（上游开启转储后按它落两行，双视角对回）。
+    trace_id = uuid.uuid4().hex if tap_svc.enabled() else None
+    if trace_id:
+        up_headers['X-Trace-ID'] = trace_id
+
+    started = time.time()
+    try:
+        async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+            resp = await client.post(url, json=body, headers=up_headers)
+        latency = int((time.time() - started) * 1000)
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001
+            data = None
+        # 记账：搜索没有 token 计量（上游 agenttool 不回 usage），0/0 与
+        # /v1/models、/v1/usage 的口径一致；错误时透传上游原文前 500 字。
+        error = None if resp.status_code < 400 else (
+            str(data)[:500] if data is not None else resp.text[:500])
+        # 客户端语义化：全池 15001 时上游网关回 429 + quota_web_search，
+        # 原样透传（客户端按 code 路由提示语）。
+        _record(key, ip, '', '', resp.status_code, 0, 0, latency, ua, error, False,
+                account=_response_account(resp))
+        tap_svc.capture(
+            body=body, headers=request.headers.items(), key=key, ua=ua,
+            path=SEARCH_UPSTREAM_PATH, protocol='chat', status=resp.status_code,
+            latency_ms=latency, stream=False, payload=data,
+            error=error, upstream_body=body, upstream_headers=up_headers,
+            trace_id=trace_id,
+        )
+        if data is not None:
+            return JSONResponse(data, status_code=resp.status_code)
+        return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
+                            status_code=resp.status_code)
+    except Exception as exc:  # noqa: BLE001
+        latency = int((time.time() - started) * 1000)
+        _record(key, ip, '', '', 502, 0, 0, latency, ua, str(exc), False,
+                account_expected=False)
+        tap_svc.capture(
+            body=body, headers=request.headers.items(), key=key, ua=ua,
+            path=SEARCH_UPSTREAM_PATH, protocol='chat', status=502,
+            latency_ms=latency, stream=False, error=str(exc),
+            upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
+        )
+        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502,
+                          'api_error', 'upstream_unavailable')

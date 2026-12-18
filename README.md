@@ -22,11 +22,9 @@
   <strong>⚠️ 使用边界：</strong>本项目只用于管理<strong>本人及亲属自愿授权</strong>的账号；禁止批量注册、账号交易、代注册、接码、盗号、绕过平台风控，以及任何商业转售或盈利性用途。使用即表示你已阅读并同意<a href="#使用边界与免责声明">完整免责声明</a>。
 </p>
 
-<a href="https://proxylane.dev/?utm_source=workbuddy-manager&utm_medium=partnership&utm_campaign=workbuddy-manager_sponsor_202610&utm_content=github_readme"><img src="docs/images/sponsor-proxylane.png" alt="ProxyLane（赞助位）" width="100%" /></a>
+<img src="docs/images/sponsor-slot.svg" alt="赞助位虚位以待" width="100%" />
 
-**赞助商**：[ProxyLane](https://proxylane.dev/?utm_source=workbuddy-manager&utm_medium=partnership&utm_campaign=workbuddy-manager_sponsor_202610&utm_content=github_readme) 住宅代理，覆盖 195 个国家，95%+ IP 获 Scamalytics 低风险评级。在 `WB_HTTP_PROXY` 的用户名里写上国家、城市和会话名，每个实例走一个住宅 IP，最长 72 小时不变，换 IP 也留在同一城市。
-
-首次购买使用优惠码 `WORKBUDDY30` 享 7 折。
+**赞助位招租**：这里可以放你的产品 —— README 首屏、面向 WorkBuddy / CodeBuddy 用户。合作与报价请邮件联系 [ithtelab@gmail.com](mailto:ithtelab@gmail.com)，标题注明「赞助」。
 
 <img src="docs/images/dashboard.png" alt="WorkBuddy Manager 仪表盘" width="100%" />
 
@@ -97,6 +95,7 @@
 - **多上游** —— 「设置 → 上游」配多个实例，各带地址与 `api_key`
 - **安全** —— 入站 IP 白 / 黑名单（CIDR）、审计日志、会话与令牌分离
 - **更新与备份** —— 一键更新（核验发布包摘要）、PostgreSQL 异地备份
+- **轨迹（调用抓包）** —— 回放每一次调用的完整上下文；客户端 / 网关两个视角可切换，能看到网关改写了什么，也能和上一轮逐块对比，并可一键导出单文件 HTML
 - **五语种界面** —— 简体中文 / 繁体 / English / 日本語 / 한국어
 
 完整清单（每条带详解）见 [功能一览（完整版）](docs/features.md)。
@@ -121,6 +120,27 @@
 
 调用日志：每一笔的模型、状态、首字延迟与扣费
 
+<img src="docs/images/traces.png" alt="轨迹（调用抓包）" width="100%" />
+
+轨迹：一次 agent 任务里的每一轮请求与响应；客户端名与版本、上下文规模、工具清单都在一屏内
+
+<details>
+<summary><b>客户端视角 / 网关视角 / 与上一轮对比</b>（点击展开）</summary>
+
+<img src="docs/images/traces-headers-client.png" alt="客户端视角：客户端原样发出的请求头与请求体" width="100%" />
+
+客户端视角：客户端**原样**发出的请求头与请求体（密钥打码，保留前 6 位）
+
+<img src="docs/images/traces-headers-gateway.png" alt="网关视角：网关改写后发往上游的请求" width="100%" />
+
+网关视角：网关改写后发往上游的请求，顶部列出被改写的字段（模型映射、参数钳制…）
+
+<img src="docs/images/traces-diff.png" alt="与上一轮对比" width="100%" />
+
+与上一轮对比：新增 / 修改的消息逐条列出，参数、system、工具变化分块显示
+
+</details>
+
 其余界面截图见 [界面预览（全部）](docs/screenshots.md)。
 
 ---
@@ -135,7 +155,7 @@
 
 ## 快速开始
 
-服务器部署需要 Docker（1 核 1G 起）；Windows 桌面用户可直接用图形安装器。三种方式任选：
+服务器部署需要 Docker（部署 1 核 1G 起；**从源码一键更新建议 2 核 2G + SSD**，低配机优先用镜像模式更新）；Windows 桌面用户可直接用图形安装器。三种方式任选：
 
 **① Windows 安装器（桌面图形化，无需 Docker / 命令行）**
 
@@ -238,7 +258,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 
 - **账号出口线路**：管理端支持按账号绑定命名 HTTP/HTTPS 代理。聊天和上游后台任务还需 workbuddy2api 配套支持，配置与兼容条件见 [账号出口线路](docs/account-proxy-routes.md)。
 - **不支持图片生成**：网关只桥接对话 / Responses / Messages 接口，不提供 `/v1/images/generations`；模型目录里的 `supports_images` 表示「可以看图」（图片输入），不是「可以生图」。官方 App 的画布 / 生图走独立链路，反代没有对应入口。
-- 请求的**请求体 / 响应体内容不做留存**，仅记录元数据（模型、状态、Token、延迟、来源），以保护隐私。
+- 请求的**请求体 / 响应体内容默认不留存**，仅记录元数据（模型、状态、Token、延迟、来源），以保护隐私。需要排查「模型为什么这么答」时，可在底栏「轨迹」里显式打开抓包：内容只写本机、密钥类字段先脱敏、按保留期自动清理（见 [调用抓包](docs/api-traffic-tap.md)）。
 - 用量统计按「天 × 密钥 × 模型」聚合；如需小时粒度可扩展 `usage_daily` 表。
 
 ---
@@ -253,6 +273,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 - [部署指南](deploy/README.md) —— 反向代理、HTTPS、Windows 原生、一键更新
 - [账号出口线路](docs/account-proxy-routes.md) —— 每个账号走不同代理出口
 - [API 令牌](docs/api-tokens.md) —— 只读令牌与作用域
+- [调用抓包](docs/api-traffic-tap.md) —— 回放每一次调用的完整上下文
+- [Web 搜索透传](docs/web-search-passthrough.md) —— `/v1/tools/search` 的用法与上游补丁要求
 - [页面监控](docs/watchdog.md) —— 上游网页改版检测、LLM 判读与邮件 / QQ 通知
 - [QQ 机器人通知与开放接口](docs/qq-bot.md) —— AstrBot 对接、UMO 与机器人控制边界
 

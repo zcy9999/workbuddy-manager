@@ -22,11 +22,9 @@ A web console for [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api)
   <strong>⚠️ Intended use:</strong> this project is only for managing accounts that <strong>you or your family members have voluntarily authorized</strong>. Bulk registration, account trading, registration-on-behalf, SMS-code farming, account theft, bypassing platform risk controls, resale, or any for-profit use are prohibited. By using this project you agree to the <a href="#intended-use--disclaimer">full disclaimer</a>.
 </p>
 
-<a href="https://proxylane.dev/?utm_source=workbuddy-manager&utm_medium=partnership&utm_campaign=workbuddy-manager_sponsor_202610&utm_content=github_readme_en"><img src="docs/images/sponsor-proxylane.png" alt="ProxyLane (sponsor)" width="100%" /></a>
+<img src="docs/images/sponsor-slot.svg" alt="Sponsor slot available" width="100%" />
 
-**Sponsor**: [ProxyLane](https://proxylane.dev/?utm_source=workbuddy-manager&utm_medium=partnership&utm_campaign=workbuddy-manager_sponsor_202610&utm_content=github_readme_en) residential proxies in 195 countries, 95%+ of IPs rated low risk by Scamalytics. Put the country, city and a session name in the `WB_HTTP_PROXY` username: each instance gets one residential IP for up to 72 hours, and a replacement IP stays in the same city.
-
-New customers get 30% off the first purchase with code `WORKBUDDY30`.
+**Sponsor slot available**: put your product at the top of this README, in front of WorkBuddy / CodeBuddy users. For rates and placement, email [ithtelab@gmail.com](mailto:ithtelab@gmail.com) with “Sponsor” in the subject.
 
 <img src="docs/images/dashboard.png" alt="WorkBuddy Manager dashboard" width="100%" />
 
@@ -105,6 +103,9 @@ upstream repo is gone, and its source is now maintained here.
 - **Multiple upstreams** — configure several instances, each with its own address and `api_key`
 - **Security** — inbound IP allow / deny lists (CIDR), audit log, separate session and API tokens
 - **Updates & backup** — one-click update (checksum-verified), off-site PostgreSQL backup
+- **Traces (call capture)** — replay the full context of every call; switch between client
+  and gateway perspectives to see what the gateway rewrote, diff a turn against the previous
+  one block by block, and export a single-file HTML
 - **Five locales** — Simplified / Traditional Chinese, English, Japanese, Korean
 
 The exhaustive list (with detail per item) lives in [the full feature list](docs/features.md).
@@ -129,6 +130,27 @@ Usage: daily / hourly, failures and latency
 
 Request logs: model, status, TTFB and billing per call
 
+<img src="docs/images/traces.png" alt="Traces (call capture)" width="100%" />
+
+Traces: every turn of one agent task, with client name and version, context size and tool list
+
+<details>
+<summary><b>Client vs gateway perspective, and diff with the previous turn</b> (click to expand)</summary>
+
+<img src="docs/images/traces-headers-client.png" alt="Client perspective: headers and body exactly as the client sent them" width="100%" />
+
+Client perspective: headers and body **exactly as sent** by the client (credentials masked, first 6 characters kept)
+
+<img src="docs/images/traces-headers-gateway.png" alt="Gateway perspective: what the gateway actually sent upstream" width="100%" />
+
+Gateway perspective: what the gateway sent upstream after rewriting, with the rewritten fields listed on top
+
+<img src="docs/images/traces-diff.png" alt="Diff against the previous turn" width="100%" />
+
+Diff against the previous turn: added and changed messages, plus parameter, system-prompt and tool changes
+
+</details>
+
 More screenshots: [full gallery](docs/screenshots.md).
 
 ---
@@ -143,7 +165,7 @@ This project is open source under the MIT licence, and anyone may use, modify an
 
 ## Quick start
 
-You need a server that can run Docker (1 vCPU / 1 GB is enough). Pick one:
+You need a server that can run Docker (1 vCPU / 1 GB is enough to run; **source-based one-click updates build upstream locally, so 2 vCPU / 2 GB + SSD is recommended** — on smaller hosts prefer image-mode updates). Pick one:
 
 **① Docker (run the container yourself)**
 
@@ -230,8 +252,11 @@ Threat model and hardening notes: [security notes](docs/security-notes.md) and t
   and does not expose `/v1/images/generations`. A model's `supports_images` flag means **image
   input**, not image generation; the official app's canvas/image flow is a separate path with
   no proxy equivalent.
-- Request and response **bodies are not stored** — only metadata (model, status, tokens,
-  latency, source), to protect privacy.
+- Request and response **bodies are not stored by default** — only metadata (model, status, tokens,
+  latency, source), to protect privacy. When you need to answer "why did
+  the model say that", turn on capture under Traces in the dock: content stays on this machine,
+  credentials are redacted first, and records expire on the retention window
+  (see [request traces](docs/api-traffic-tap.md)).
 - Usage is aggregated per day × key × model; hourly granularity would require extending the
   `usage_daily` table.
 
@@ -247,6 +272,8 @@ Threat model and hardening notes: [security notes](docs/security-notes.md) and t
 - [Deployment guide](deploy/README.md) — reverse proxy, HTTPS, Windows, updates
 - [Account proxy routes](docs/account-proxy-routes.md) — per-account egress
 - [API tokens](docs/api-tokens.md) — read-only tokens and scopes
+- [Request traces](docs/api-traffic-tap.md) — replay the full context of every call
+- [Web search passthrough](docs/web-search-passthrough.md) — `/v1/tools/search` usage and upstream patch requirement
 - [Page watchdog](docs/watchdog.md) — upstream page change detection, LLM triage, email / QQ alerts
 - [QQ notifications & open API](docs/qq-bot.md) — AstrBot integration, UMO, bot control boundaries
 

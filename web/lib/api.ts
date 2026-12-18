@@ -29,11 +29,14 @@ import type {
   CreatedRedPacket,
   CreditExpiry,
   CreditsMeta,
+  DatabaseCompactResult,
+  DatabaseStatus,
   DrawResult,
   AccountBackfillInfo,
   AutoUpdateConfig,
   AutoUpdateInfo,
   GithubMirror,
+  GatewayCors,
   IpAccessLog,
   IpRule,
   KeyExportResult,
@@ -59,6 +62,12 @@ import type {
   RequestLog,
   SecurityConfig,
   StatsSummary,
+  StatsRealtime,
+  TapConfigResponse,
+  TapDiff,
+  TapSession,
+  TapSessionDetail,
+  TapTurn,
   TaskLogResponse,
   TaskRunStatus,
   UpdateCheck,
@@ -185,19 +194,44 @@ const groupQs = (upstreamId?: number | null): string =>
   upstreamId == null ? '' : `?upstream_id=${encodeURIComponent(String(upstreamId))}`;
 
 export interface AccountRiskEvent {
-  id: string; uid: string; nickname: string; group: string; realm: string;
+  id: string; uid: string; nickname: string; note?: string; group: string; realm: string;
   operation: string; http_status: number; ts: number; historical: boolean;
   acknowledged: boolean; paused: boolean | null; action_error: string;
   pause_until: number; needs_review: boolean; failures: number;
+  detail?: string; detail_cn?: string;
+  /** `info` = 一键执行等低频任务 5xx，仪表盘默认不展示；账号页仍保留。 */
+  severity?: 'critical' | 'warning' | 'info';
 }
 
 export const accountRiskApi = {
-  list: (realm: string, upstreamId: number | null = null, allGroups = false, includeAcknowledged = false) =>
+  list: (realm: string, upstreamId: number | null = null, allGroups = false, includeAcknowledged = false,
+         activeOnly = false) =>
     get<{items: AccountRiskEvent[]; failed_groups: string[]; total: number}>('/api/account-risk',
-      {realm, upstream_id: upstreamId ?? undefined, all_groups: allGroups, include_acknowledged: includeAcknowledged}),
+      {realm, upstream_id: upstreamId ?? undefined, all_groups: allGroups,
+       include_acknowledged: includeAcknowledged, active_only: activeOnly}),
   resume: (id: string) => post<{ok: boolean}>(`/api/account-risk/${encodeURIComponent(id)}/resume`),
   acknowledge: (id: string) => post<{ok: boolean}>(`/api/account-risk/${encodeURIComponent(id)}/acknowledge`),
 };
+
+/**
+ * `POST /api/auth/start` 的响应。
+ *
+ * `target` 只有**重登**（请求里带了 `uid`）时才有：后端据此回显「这次到底在给
+ * 哪个账号换凭证」，界面拿它显示标题与版本，并在扫错号时继续显示目标是谁。
+ */
+export interface AuthStartResult {
+  state: string;
+  authUrl: string;
+  realm: Realm;
+  target?: {
+    uid: string;
+    nickname: string;
+    realm: Realm;
+    file: string;
+    /** 面板里被「临时停用」：重登只刷凭证，不会自动启用它 */
+    panel_disabled: boolean;
+  };
+}
 
 export const accountApi = {
   proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
@@ -218,6 +252,20 @@ export const accountApi = {
     put<{ok: boolean; weight: number; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
   /**
+   * 设置 / 清除账号级「不参与定时任务」（issue #437）。
+   *
+   * 写的是上游 auth 文件顶层 `skip_tasks`（不是本端库）：任务挑选发生在上游，
+   * 它必须能读到。`true` 只是让定时任务跳过该账号，**转发不受影响**——
+   * 与「临时停用」把账号摘出池子是两回事。
+   *
+   * 走 POST body 而不是 query：`enabled` 是布尔值，放 query 容易出现字符串
+   * "false" 被当成真值的静默错绑（见 server/tests/test_request_binding.py）。
+   */
+  setSkipTasks: (file: string, enabled: boolean, upstreamId?: number | null) =>
+    post<{ok: boolean; file: string; uid: string; skip_tasks: boolean;
+          changed: boolean; reload_triggered: boolean}>(
+      '/api/accounts/skip-tasks', {file, enabled, upstream_id: upstreamId ?? undefined}),
+  /**
    * 某分组的账号列表。upstreamId 省略 / null = 默认分组。
    *
    * 「分组」= 一套上游实例（账号池）：账号文件读该分组的目录、运行状态问该
@@ -226,6 +274,16 @@ export const accountApi = {
   list: (upstreamId?: number | null) =>
     get<AccountsResponse>('/api/accounts',
                           upstreamId == null ? undefined : {upstream_id: upstreamId}),
+  /**
+   * 本分组的自定义顺序（拖拽排序）。
+   *
+   * 顺序存在服务端而不是浏览器里：它是这份部署的**共享视图**，换设备 / 换浏览器
+   * 打开要看到同一份顺序。它只是展示顺序，不影响上游选号或任何一次调用的结果。
+   */
+  order: (upstreamId?: number | null) =>
+    get<{order: string[]}>('/api/accounts/order' + groupQs(upstreamId)),
+  saveOrder: (order: string[], upstreamId?: number | null) =>
+    put<{order: string[]}>('/api/accounts/order' + groupQs(upstreamId), {order}),
   exportZip: async (upstreamId?: number | null) => {
     const response = await http.get<Blob>('/api/accounts/export' + groupQs(upstreamId), {
       responseType: 'blob',
@@ -255,13 +313,21 @@ export const accountApi = {
    * （国际版新号聊天报 14017）。用户在弹窗里改地区会重新发码，所以这里带的
    * 总是当前这张码对应的地区。
    */
-  start: (realm: Realm = 'cn', upstreamId?: number | null, region?: string, proxy?: string) =>
-    post<{state: string; authUrl: string; realm: Realm}>(
-      '/api/auth/start' + groupQs(upstreamId), {realm, region, proxy}),
+  /**
+   * 发起扫码登录。
+   *
+   * `uid` 非空 = **重登这个账号**（见后端 `auth_start` 的说明）：版本会跟随该
+   * 账号、扫到的账号必须就是它、落盘就地写它已有的那份文件。不传 = 添加新账号。
+   */
+  start: (realm: Realm = 'cn', upstreamId?: number | null, region?: string,
+          proxy?: string, uid?: string) =>
+    post<AuthStartResult>(
+      '/api/auth/start' + groupQs(upstreamId), {realm, region, proxy, uid}),
   /** 轮询扫码结果。region 仅国际版需要（新号必须先做地区注册） */
   poll: (state: string, realm?: Realm, region?: string, upstreamId?: number | null) =>
     get<{
-      status: 'waiting' | 'success' | 'expired' | 'invalid' | 'realm_mismatch';
+      status: 'waiting' | 'success' | 'expired' | 'invalid' | 'realm_mismatch'
+        | 'account_mismatch';
       uid?: string;
       nickname?: string;
       updated?: boolean;
@@ -269,6 +335,21 @@ export const accountApi = {
       region_note?: string;
       expected?: Realm;
       got?: Realm;
+      /** account_mismatch：要重登的是谁、扫到的又是谁 */
+      expected_uid?: string;
+      expected_name?: string;
+      /**
+       * 重登成功后**当场**解除上游系统禁用的结果。没有这个字段 = 不是重登。
+       * `ok=false` 时 `message` 就是要给用户看的原因（管理接口没开 / api_key
+       * 不对 / 账号被封禁）；`pending=true` = 还在后台尝试。
+       */
+      revive?: {
+        attempted: boolean;
+        ok: boolean;
+        still_disabled?: boolean | null;
+        pending?: boolean;
+        message?: string;
+      };
     }>('/api/auth/poll', {state, realm, region, upstream_id: upstreamId ?? undefined}),
   remove: (file: string, upstreamId?: number | null) =>
     del<{success: boolean}>(`/api/accounts/${encodeURIComponent(file)}${groupQs(upstreamId)}`),
@@ -310,7 +391,7 @@ export const accountApi = {
        upstreamId == null ? undefined : {upstream_id: upstreamId}),
   /** 并发刷新所有账号的实时积分 */
   /** 查询全部账号积分；force=false 时 60 秒内命中服务端缓存 */
-  refreshCredits: (force = true, upstreamId?: number | null) =>
+  refreshCredits: (force = true, upstreamId?: number | null, file?: string) =>
     post<{
       total: number;
       succeeded: number;
@@ -318,7 +399,9 @@ export const accountApi = {
       meta: Record<string, CreditsMeta>;
       failed: string[];
     }>('/api/accounts/refresh-credits?force=' + (force ? 'true' : 'false')
-       + (upstreamId == null ? '' : `&upstream_id=${encodeURIComponent(String(upstreamId))}`)),
+       + (upstreamId == null ? '' : `&upstream_id=${encodeURIComponent(String(upstreamId))}`)
+       // 单账号刷新（issue #432）：给了文件名就只刷这一个号
+       + (file ? `&file=${encodeURIComponent(file)}` : '')),
   checkinAll: (upstreamId?: number | null) =>
     post<{
       /**
@@ -332,6 +415,8 @@ export const accountApi = {
       already: number;
       /** 不适用的账号数（国际版没有签到体系）。它既不算成功也不算失败 */
       skipped: number;
+      /** 已设置「不参与定时任务」而跳过的账号数（issue #437，单列） */
+      skip_tasks: number;
       results: {
         nickname: string; ok: boolean; message: string;
         code?: number; skipped?: boolean; already?: boolean;
@@ -650,6 +735,33 @@ export const logApi = {
   accountBackfill: () => get<AccountBackfillInfo>('/api/logs/account-backfill'),
 };
 
+/* ── 调用抓包（Trace Tap）───────────────────────────── */
+export const tapApi = {
+  config: () => get<TapConfigResponse>('/api/tap/config'),
+  saveConfig: (
+    body: Partial<{enabled: boolean; max_body: number; retention_days: number; max_sessions: number}>,
+  ) => put<TapConfigResponse>('/api/tap/config', body),
+  prune: () => post<{turns: number; stats: TapConfigResponse['stats']}>('/api/tap/prune'),
+  sessions: (params: Record<string, unknown>) =>
+    get<{total: number; items: TapSession[]}>('/api/tap/sessions', params),
+  /** 触发一次历史重算：按库里已有的 UA 重新归类、并把辅助调用挂回主会话。 */
+  backfill: () => post<{changed: number; aux: number}>('/api/tap/backfill'),
+  session: (id: number) => get<TapSessionDetail>(`/api/tap/sessions/${id}`),
+  remove: (id: number) => del<{ok: boolean}>(`/api/tap/sessions/${id}`),
+  turn: (id: number) => get<TapTurn>(`/api/tap/turns/${id}`),
+  diff: (before: number, after: number) =>
+    get<TapDiff>('/api/tap/diff', {before, after}),
+  clear: () => post<{ok: boolean; turns: number}>('/api/tap/clear'),
+  /**
+   * 导出自包含 HTML 的地址。
+   *
+   * 走浏览器原生下载（而不是 axios 取文本再拼 Blob）：附件带
+   * `Content-Disposition`，由浏览器决定落在哪里，也不会把几十 KB 的 HTML
+   * 塞进前端内存再拼一遍。带 BASE_PATH —— 子路径部署时裸路径会 404。
+   */
+  exportUrl: (id: number) => `${BASE_PATH}/api/tap/sessions/${id}/export`,
+};
+
 /* ── 用量统计 ───────────────────────────────────────── */
 /** 自定义日期范围（issue #257）：两端都含；与 days 同时传时后端优先用日期。 */
 export interface StatsRange {
@@ -694,6 +806,14 @@ export const statsApi = {
     ),
   repairUsage: () =>
     post<{repaired: number; requests: number; tokens: number}>('/api/stats/repair-usage'),
+  /**
+   * 实时并发 / RPM / 近 3 分钟走势。
+   *
+   * 与上面那些「按天聚合」的不是一回事：`inflight`/`capacity` 是**此刻**的瞬时值
+   * （来自上游 /status），`rpm_*`/`peaks`/`series` 来自本库、只含已完成请求。所以
+   * 它们的刷新节奏也不同（界面每 1 秒拉一次），也不跟 `range` 自定义区间走。
+   */
+  realtime: (days = 1) => get<StatsRealtime>('/api/stats/realtime', {days}),
 };
 
 /* ── 安全 / IP ──────────────────────────────────────── */
@@ -841,6 +961,10 @@ export const systemApi = {
   githubMirror: () => get<GithubMirror>('/api/settings/github-mirror'),
   saveGithubMirror: (mirror: string) =>
     put<GithubMirror>('/api/settings/github-mirror', {mirror}),
+  /** 网关数据面 CORS（issue #445）：给浏览器里的前端页面直连 `/v1` 用 */
+  gatewayCors: () => get<GatewayCors>('/api/settings/gateway-cors'),
+  saveGatewayCors: (body: Partial<Pick<GatewayCors, 'enabled' | 'origins' | 'max_age'>>) =>
+    put<GatewayCors>('/api/settings/gateway-cors', body),
   /** 自动更新：定时检测，在时间窗内自动执行一键更新 */
   autoUpdate: () => get<AutoUpdateInfo>('/api/settings/auto-update'),
   saveAutoUpdate: (cfg: AutoUpdateConfig) =>
@@ -893,4 +1017,15 @@ export const pgSyncApi = {
   importData: () =>
     post<{ok: boolean; message: string; status: PgSyncStatus}>('/api/settings/pg-sync/import'),
   status: () => get<PgSyncStatus>('/api/settings/pg-sync/status'),
+};
+
+/* ── 数据库维护（issue #492 第二步）────────────────────── */
+export const maintenanceApi = {
+  database: () => get<DatabaseStatus>('/api/maintenance/database'),
+  /**
+   * 压缩数据库。3GB 级别的库在机械盘上可能要一两分钟，远超默认 60s 超时；
+   * 后端只在替换完成（或明确失败）后返回，所以这里单独放宽。
+   */
+  compact: async () => (await http.post<DatabaseCompactResult>(
+    '/api/maintenance/database/compact', {}, {timeout: 600000})).data,
 };

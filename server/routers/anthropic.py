@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
+from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -53,7 +54,10 @@ _STOP_REASON = {
     'length': 'max_tokens',
     'tool_calls': 'tool_use',
     'function_call': 'tool_use',
-    'content_filter': 'end_turn',
+    # Anthropic 把内容安全拦截表达成 refusal，而不是普通的 end_turn；
+    # 客户端据此决定是否展示拒绝原因 / 触发重试。
+    'content_filter': 'refusal',
+    'refusal': 'refusal',
 }
 
 
@@ -429,6 +433,7 @@ def to_openai_request(body: dict) -> dict:
                 # 正确做法：tool 消息只留文字，图片提升到紧随其后的 user 消息。
                 raw_result = block.get('content')
                 result_text = _text_of(raw_result)
+                is_error = block.get('is_error') is True
                 result_images: list[dict] = []
                 if isinstance(raw_result, list):
                     for sub in raw_result:
@@ -442,6 +447,11 @@ def to_openai_request(body: dict) -> dict:
                     result_text = str(raw_result or '')
                 elif not result_text:
                     result_text = '[图片]'  # 上游要求 tool content 非空
+                if is_error:
+                    # OpenAI 的 role:tool 消息没有 is_error 字段，只能把语义写进
+                    # 文本，否则模型会把失败的调用当成正常结果继续推理。
+                    result_text = (f'[tool error] {result_text}'
+                                   if result_text else '[tool error]')
                 tool_images.extend(result_images)
                 tool_results.append({
                     'role': 'tool',
@@ -501,6 +511,10 @@ def to_openai_request(body: dict) -> dict:
     for src, dst in (('temperature', 'temperature'), ('top_p', 'top_p')):
         if body.get(src) is not None:
             out[dst] = body[src]
+    # OpenAI Chat 没有标准 top_k，但上游是 map 透传：能消费就生效，不消费也
+    # 不会报错。丢掉它反而会让 Anthropic 客户端的采样设置静默失效。
+    if body.get('top_k') is not None:
+        out['top_k'] = body['top_k']
     # 推理档位（issue #39）：Anthropic 的 output_config.effort / thinking.budget_tokens
     # → 上游的 reasoning_effort。不映射的话用户选了档位却拿到默认档，且无从自查。
     effort = _reasoning_effort(body)
@@ -795,6 +809,10 @@ class _StreamTranslator:
         return out
 
     def _open_think(self) -> list[bytes]:
+        # 每个 thinking block 的 signature 只覆盖**本块**的正文。若不清空，
+        # 同一轮里第二段思考的签名会把第一段也编进去；客户端回传两段时，
+        # 网关解码后会得到重复的推理内容。
+        self.think_buf = ''
         self.think_index = self.next_index
         self.next_index += 1
         return [_event('content_block_start', {
@@ -838,6 +856,15 @@ class _StreamTranslator:
         reasoning = delta.get('reasoning_content')
         if self.thinking and isinstance(reasoning, str) and reasoning:
             if self.think_index is None:
+                # interleaved thinking 可能在正文或工具调用之后再来一段思考。
+                # Anthropic 的 content block 必须按 index 顺序关闭/开启，不能
+                # 让文本块和思考块同时处于打开状态；先关掉当前块再开新思考块。
+                if self.text_index is not None:
+                    out += self._close(self.text_index)
+                    self.text_index = None
+                if self.tool_index is not None:
+                    out += self._close(self.tool_index)
+                    self.tool_index = None
                 out += self._open_think()
             self.think_buf += reasoning
             out.append(_event('content_block_delta', {
@@ -977,6 +1004,9 @@ async def messages(request: Request):
     model = body.get('model')
     if not isinstance(model, str) or not model.strip():
         return _err('model 必须是字符串')
+    # 客户端原样的 Anthropic 请求体（快照要在 clamp_max_tokens 之前：那一步会
+    # 就地改 `max_tokens`，之后就看不出客户端原本要了多少）。
+    client_body = tap_svc.snapshot(body)
     # max_tokens 在 Anthropic 协议里是**必填项**，缺失即 400（与 OpenAI 不同）
     if body.get('max_tokens') is None:
         return _err('缺少必填字段 max_tokens')
@@ -1014,6 +1044,7 @@ async def messages(request: Request):
 
     if mapped:
         payload['model'] = mapped
+    gateway.pin_key_realm_model(payload, key)
     if stream:
         payload.setdefault('stream_options', {})
         if isinstance(payload['stream_options'], dict):
@@ -1028,13 +1059,21 @@ async def messages(request: Request):
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
         return _err(str(exc), 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
+    # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
+    up_headers = gateway._upstream_headers(upstream)
+    # 关联键：让上游的出站转储能精确对回这一轮（见 gateway 同名注释）
+    # 关联键只服务抓包：关闭时不发这个头，交给上游自己按会话生成 32 位 ID。
+    # 开着时也用 32 位 hex（与上游/官方客户端同形），16 位会改变出站头的形状。
+    trace_id = uuid.uuid4().hex if tap_svc.enabled() else None
+    if trace_id:
+        up_headers['X-Trace-ID'] = trace_id
     started = time.time()
 
     if not stream:
         try:
-            async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=payload,
-                                         headers=gateway._upstream_headers(upstream))
+                                         headers=up_headers)
             latency = int((time.time() - started) * 1000)
             usage: dict = {}
             try:
@@ -1048,7 +1087,28 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort,
+                usage=usage, effort=effort, account=gateway._response_account(resp),
+            )
+            # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
+            # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
+            # 客户端视角：Anthropic 客户端实际收到的报文（翻译后的形态）。
+            # 与 `payload`（上游原文）是两份东西，抓包页要能对着看。
+            client_doc = None
+            if resp.status_code < 400:
+                try:
+                    client_doc = to_anthropic_response(
+                        data if isinstance(data, dict) else {}, model,
+                        thinking=want_thinking)
+                except Exception:  # noqa: BLE001 - 翻译失败不该影响抓包
+                    client_doc = None
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path='/v1/messages', protocol='anthropic',
+                status=resp.status_code, latency_ms=latency, stream=False,
+                payload=data, usage=usage,
+                error=None if resp.status_code < 400 else str(data)[:500],
+                upstream_body=payload, upstream_headers=up_headers,
+                trace_id=trace_id, client_response=client_doc,
             )
             if resp.status_code >= 400:
                 msg = ''
@@ -1059,19 +1119,29 @@ async def messages(request: Request):
                     msg = resp.text[:300]
                 return _err(msg, resp.status_code, 'api_error',
                             hint=gateway._error_hint(data))
-            return JSONResponse(to_anthropic_response(
-                data if isinstance(data, dict) else {}, model, thinking=want_thinking))
+            # 复用上面为抓包算好的那份：翻译一次就够，重复翻译既慢又可能
+            # 因为两次取值不同（例如时间戳字段）而在界面上与实际的响应对不上。
+            return JSONResponse(client_doc if client_doc is not None else
+                                to_anthropic_response(
+                                    data if isinstance(data, dict) else {},
+                                    model, thinking=want_thinking))
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
                             account_expected=gateway._account_expected_after_error(exc))
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path='/v1/messages', protocol='anthropic', status=502,
+                latency_ms=latency, stream=False, error=str(exc),
+                upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
+            )
             return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
-                                   headers=gateway._upstream_headers(upstream))
+                                   headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
@@ -1081,6 +1151,13 @@ async def messages(request: Request):
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     status_code = resp.status_code
+    picked_account = gateway._response_account(resp)
+
+    # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
+    raw_stream = tap_svc.RawStream()
+    # 回给客户端的那条流（Anthropic 事件）。与 `raw_stream` 分开：那份是上游的
+    # OpenAI 形态，这份才是客户端手里拿到的报文 —— 抓包页的「客户端视角」用它。
+    client_stream = tap_svc.RawStream()
 
     async def gen():
         usage: dict = {}
@@ -1088,11 +1165,43 @@ async def messages(request: Request):
         translator = _StreamTranslator(model, thinking=want_thinking)
         error_text: str | None = None
         first_token_ms: int | None = None
+        # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
+        # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
+        first_frame_ms: int | None = None
+        # chunk 边界可能把 `data:` 行切开，留一段残片跨块判定（见 gateway 同名注释）。
+        first_frame_buf = ''
         abort = False   # 中途出错需中止转发（缓冲超限 / 上游回 error 帧）
+        # 内容空闲看门狗（issue #485）：按「距上一个数据帧」计时，保活帧
+        # （SSE 注释）不续命。按数据帧而不是按正文 delta，是为了别误杀
+        # 长时间只有 tool_calls 增量的合法流。
+        # 断开后走下面既有的 error 事件收尾（发在 message_stop 之前）。
+        idle_limit = config.STREAM_IDLE_TIMEOUT
+        last_activity_at = time.monotonic()
 
         try:
             async for chunk in resp.aiter_bytes():
-                pending += chunk.decode('utf-8', errors='ignore')
+                if await request.is_disconnected():
+                    error_text = 'client disconnected'
+                    abort = True
+                    break
+                piece = chunk.decode('utf-8', errors='ignore')
+                raw_stream.feed(piece)
+                # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
+                # 一个记首次到达、一个记最近活跃，互不覆盖。
+                if first_frame_ms is None:
+                    first_frame_buf += piece
+                    if gateway._has_data_frame(first_frame_buf):
+                        first_frame_ms = int((time.time() - started) * 1000)
+                        first_frame_buf = ''
+                    elif '\n' in first_frame_buf:
+                        first_frame_buf = first_frame_buf.rsplit('\n', 1)[1]
+                if 'data:' in piece:
+                    last_activity_at = time.monotonic()
+                if idle_limit > 0 and time.monotonic() - last_activity_at > idle_limit:
+                    error_text = 'upstream idle for %ds without content' % idle_limit
+                    abort = True
+                    break
+                pending += piece
 
                 if status_code >= 400:
                     # 有数据就留一份：早先要等到 4000 字节才取，而常见的上游错误体
@@ -1152,6 +1261,7 @@ async def messages(request: Request):
                         usage.update(frame_usage)
 
                     for event in translator.feed(obj):
+                        client_stream.feed(event.decode('utf-8', 'ignore'))
                         yield event
 
                     if translator.saw_content and first_token_ms is None:
@@ -1173,14 +1283,17 @@ async def messages(request: Request):
             #     残缺」的回答：不重试、不报错，排障时毫无线索；截断点若落在
             #     input_json_delta 中间，还会拿半截 JSON 去执行工具调用。
             if error_text:
-                yield _event('error', {
+                err_event = _event('error', {
                     'type': 'error',
                     'error': {'type': 'api_error', 'message': error_text},
                 })
+                client_stream.feed(err_event.decode('utf-8', 'ignore'))
+                yield err_event
             # 仍补一套收尾事件（含 message_start，若流尚未开始）：部分客户端期
             # 待流以 message_stop 结束，缺了会一直等（挂住）。error 已先发出，
             # 不会再被吞掉。
             for event in translator.finish(None, force=True):
+                client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
         finally:
             await resp.aclose()
@@ -1190,7 +1303,16 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
-                usage=usage, first_token=first_token_ms, effort=effort,
+                usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
+                effort=effort, account=picked_account,
+            )
+            tap_svc.capture(
+                body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                path='/v1/messages', protocol='anthropic', status=status_code,
+                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                text=raw_stream.text(), usage=usage, error=error_text,
+                upstream_body=payload, upstream_headers=up_headers,
+                trace_id=trace_id, client_response=client_stream.text() or None,
             )
 
     return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
