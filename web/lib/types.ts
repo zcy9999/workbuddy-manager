@@ -11,6 +11,9 @@ export interface RefreshRisk {
 }
 
 export interface Account {
+  /** 文件元数据变更标识，只供页面淘汰旧结果，不含令牌信息。 */
+  account_revision?: string;
+  refresh_succeeded_at?: number | null;
   /** 本面板记录的添加时间（Unix 秒）；旧账号/直接拷贝的文件可能未知。 */
   added_at?: number | null;
   refresh_risk?: RefreshRisk | null;
@@ -20,13 +23,14 @@ export interface Account {
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
+  credit_reserve?: number;
+  /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
+  active_credit_reserve?: number;
   /**
    * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
    *
-   * true = 账号**仍在号池里、照常参与转发**，但上游调度器的签到 / 保活 / 旅行 /
-   * 活跃 / 开学季 / 夜猫子等任务逐号跳过它。与「临时停用」不同：后者会把账号
-   * 摘出池子、连转发一起停掉。企业账号不支持签到（400/10001），用这个开关既
-   * 不退池、也不再让任务白打上游。
+   * true = 自动签到和成长活动跳过该账号，不更改其转发和令牌续期设置。
    */
   skip_tasks?: boolean;
   /** 该令牌签发的总时长（秒）；后端从 JWT 解出，解不出为 null */
@@ -45,10 +49,14 @@ export interface Account {
   /** 来自 workbuddy2api /status 的运行时字段，可能为空 */
   healthy?: boolean | null;
   disabled?: boolean | null;
-  /** 被上游禁用时的原因（如 11140 request illegal 需重新登录）；空串表示未给出 */
+  /** 来自上游的停用原因。手动停用、凭证失效和政策限制分别处理。 */
   disabled_reason?: string | null;
+  auth_status?: 'token_revoked' | 'token_expired' | 'account_restricted' | 'session_dead' | 'auth_rejected' | null;
+  /** 本次查询受限。独立于账号池的禁用状态。 */
+  creditRestricted?: boolean;
   in_flight?: number | null;
   cooling?: boolean | null;
+  cool_reason?: string | null;
   /** 冷却剩余秒数（上游权威值：可能是上游明说的重置时刻，也可能是有界退避）；null = 未在冷却 */
   cool_remaining_sec?: number | null;
   /**
@@ -109,10 +117,16 @@ export interface Account {
    * 加载它」。混为一谈会把正常账号误报成文件损坏（实测确认过这个误报）。
    */
   poolUnknown?: boolean;
+  /** 两端给出的最近一次续期时间不同，本轮不能合并会话状态。 */
+  poolSessionMismatch?: boolean;
+  /** 同一分组多个文件共用 UID，只能按文件版本归属实时余额。 */
+  requireCreditRevision?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
-  invalid_reason_code?: 'panel_disabled';
+  invalid_reason_code?: 'panel_disabled' | 'realm_unavailable' | 'ambiguous_identity';
+  /** 账号所属版本在上游关闭或不可路由，独立于手动停用和认证状态。 */
+  realm_unavailable?: boolean;
   /**
    * 积分查询或刷新令牌连续收到明确的认证拒绝（issue #490）。
    *
@@ -159,7 +173,7 @@ export interface AccountsResponse {
   accounts: Account[];
   /** 已从上游同步到运行时状态的账号数 */
   pool_synced?: number;
-  /** 上游是否可达 */
+  /** 已取得完整的上游账号名单，个别账号仍可能在等待会话同步。 */
   pool_available?: boolean;
   /** 是否由面板直接管理同址分组的独立账号池。 */
   local_group_pool?: boolean;
@@ -278,8 +292,22 @@ export interface PoolCounts {
   in_flight_full: number;
 }
 
+/** 工作中的单账号接单状态，由上游按版本返回，uid 只含短标识。 */
+export interface SingleAccountSlot {
+  uid?: string;
+  state: 'idle' | 'ready' | 'busy' | 'cooling' | 'reauth' | 'paused' | 'unavailable';
+  reason?: 'cooling' | 'model_cooling' | 'credit_exhausted' | 'reauth' | 'paused' | 'restricted' | 'busy' | 'empty' | 'upstream_unreachable' | 'unavailable';
+  until?: string;
+}
+
 export interface UpstreamStatus {
+  ambiguous_uids?: string[];
   connected: boolean;
+  /** #623 展示固定类别，不直接回显上游错误文本。 */
+  status_error?: 'unauthorized' | 'not_found' | 'unreachable' | 'timeout' | 'unavailable' | 'invalid_response' | 'incomplete';
+  /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
+  prompt_reload?: boolean;
+  prompt_reload_error?: boolean;
   accounts?: Record<string, unknown>[];
   cooling?: number;
   disabled?: number;
@@ -293,6 +321,14 @@ export interface UpstreamStatus {
    * 注意 healthy 是**汇总层**字段，账号明细里没有它（曾因此在界面上恒显示 0）。
    */
   realm_totals?: Record<string, PoolCounts>;
+  /** 旧上游不返回此字段。运行值可能暂时与配置文件中的 pool.single_account 不同。 */
+  single_account?: {
+    enabled: boolean;
+    cn: SingleAccountSlot;
+    global: SingleAccountSlot;
+  };
+  /** 每版已固定的接单账号数，包含等待恢复的名额。limit 是保留的配置值。 */
+  active_accounts?: {limit: number; cn: number; global: number};
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -323,7 +359,7 @@ export interface ProxyRoute {
   /** 绑了 ≥3 台时的风控提示（同一个出口 IP 上的号容易被上游按 IP 聚类） */
   shared_warning?: boolean;
   /** 上次测试的结果（面板里记着） */
-  probe?: {ok: boolean; ms: number; at: number; exit_ip?: string; error?: string} | null;
+  probe?: ProxyProbe | null;
 }
 
 export interface RouteAccount {
@@ -350,6 +386,7 @@ export interface RouteBindingsResponse {
 }
 
 export interface ProxyRouteList {
+  probe_daily?: boolean;
   routes: ProxyRoute[];
   default: string;
   schemes: string[];
@@ -361,10 +398,15 @@ export interface ProxyRouteList {
 export interface ProxyProbe {
   ok: boolean;
   ms: number;
+  /** 上一次保存的检测时间（Unix 秒）。全局出口的即时检测不写历史。 */
+  at?: number;
   exit_ip?: string;
+  country?: string;
+  city?: string;
+  org?: string;
   exit_info?: string;
   error?: string;
-  /** 失败时的可行动提示（协议/端口/认证/规则），原始 error 仍保留 */
+  /** 失败时的处理建议（协议 / 端口 / 认证 / 规则） */
   hint?: string;
 }
 
@@ -383,6 +425,11 @@ export interface ProxySettings {
 
 export interface ModelInfo {
   id: string;
+  alias_of?: string;
+  promotion_label?: string;
+  promotion_hint?: string;
+  promotion_numeric?: boolean;
+  promotion_ends_at?: number;
   owned_by?: string;
   /** 上下文窗口（上游动态拉取给出；静态回退表为固定值） */
   context_length?: number;
@@ -408,6 +455,12 @@ export interface ModelListResponse {
 /** 模型目录里的一条：比 /v1/models 多显示名与推理档位 */
 export interface CatalogModel {
   id: string;
+  /** 只显示上游已确认的归属和活动，截止时间为 Unix 秒。 */
+  alias_of?: string;
+  promotion_label?: string;
+  promotion_hint?: string;
+  promotion_numeric?: boolean;
+  promotion_ends_at?: number;
   /** 生成类型：空串=聊天，image=生图，video=视频生成 */
   generation_kind?: '' | 'image' | 'video';
   image_generation?: boolean;
@@ -556,6 +609,12 @@ export interface UpstreamEndpoint {
    * 空串 = 该分组只用于密钥转发，不管账号。默认分组 = 部署时的 WB_AUTH_DIR。
    */
   auth_dir: string;
+  /** 与默认组共用地址，由面板直接调度独立目录中的账号。 */
+  local_group_pool?: boolean;
+  /** 仅适用于本地独立分组。默认组由配套上游配置。 */
+  local_single_account?: boolean;
+  /** 仅在本地分组中使用新鲜的余额明细，为未绑定的会话优先分配临期积分。 */
+  local_expiring_first?: boolean;
   /**
    * 该分组上游实例的容器名（可选）：面板「重启该分组」按它 docker restart。
    * 空串 = 不能从面板重启（账号文件的增删改由上游热加载自动收录）。
@@ -623,13 +682,12 @@ export interface ApiKey {
 /**
  * 密钥导出结果（`POST /api/keys/export`）。
  *
- * 两个客户端的载荷载体不同，故用可选字段而不是联合类型：调用方按 `client`
- * 取值即可，避免为两个分支各写一份收窄逻辑。
- *   · ccswitch → `app_type` + `settings_config`
- *   · zcode    → `provider`（片段，含 providerRule 与 providerModelRules）
+ * 各客户端按 client 取对应片段。OpenCode 和 Claude Code 只导出配置，
+ * 不参与本机应用探测和一键写入。
  */
 export interface KeyExportResult {
-  client: 'ccswitch' | 'zcode';
+  client: 'ccswitch' | 'zcode' | 'opencode' | 'claude-code';
+  filename?: string;
   /** 面板对外地址 + /v1，客户端实际要填的 base URL */
   base_url: string;
   realm: 'cn' | 'global';
@@ -760,6 +818,8 @@ export interface CreatedApiToken extends ApiToken {
 export interface RequestLog {
   id: number;
   ts: number;
+  /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
+  realm?: 'cn' | 'global';
   key_id: number | null;
   key_name: string | null;
   ip: string;
@@ -1051,8 +1111,8 @@ export interface StatsRealtime {
   per_account_limit?: number;
   /** 国际版账号的单账号在途上限（`pool.max_in_flight_global`，不是全池上限） */
   per_account_limit_global?: number;
-  /** 全池同时在途上限 = 各账号按 realm 取上限后求和 */
-  /** 总在途上限；`null` = 不限（上游 `pool.max_in_flight` 为 0）。缺失 = 上游不可达。 */
+  /** 总在途上限按版本和账号合计。开启单账号接单时，每个有账号的版本只计一个账号的上限。
+   * `null` 表示不限，缺失表示上游不可达。 */
   capacity?: number | null;
   full_accounts?: number;
   healthy?: number;
@@ -1200,6 +1260,9 @@ export interface UpstreamConfig {
   features?: Record<string, unknown>;
   session_sticky?: Record<string, unknown>;
   prompt?: Record<string, unknown>;
+  /** 仅会话管理员可读。保存时附上开始编辑时的版本，避免整组覆盖他人修改。 */
+  prompt_revision?: string;
+  prompt_invalid?: boolean;
   server?: Record<string, unknown>;
   upstream?: Record<string, unknown>;
   /** 国际版（workbuddy.ai）路由：enabled / chat_base / billing_base */
@@ -1225,6 +1288,8 @@ export interface CreditExpiry {
 
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
+  account_revision?: string;
+  auth_status?: 'account_restricted' | null;
   cached: boolean;
   cache_age: number | null;
   message?: string;
@@ -1326,7 +1391,7 @@ export interface TaskRunStatus {
 
 
 /** 账号 × 模型探测的单条结果（issue #270） */
-export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'auth' | 'no_model' | 'error';
+export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'credit_reserve' | 'auth' | 'no_model' | 'error';
 
 export interface ProbeModelResult {
   /** 探测成功且已同步网关（解除该模型 11102 误标）；上游没开管理接口时缺省 */
@@ -1385,6 +1450,8 @@ export interface UpdateStatus {
   ok: boolean | null;
   /** 文件已就位，服务仍待重启。旧版更新器不返回此字段。 */
   restart_required?: boolean;
+  /** 管理端已更新，网关未完成重建或标识未同步。 */
+  upstream_pending?: boolean;
   version_mismatch?: boolean;
   step: string;
   logs: UpdateLogLine[];
@@ -1517,6 +1584,9 @@ export interface Versions {
  * 这一列空的时候有四种完全不同的原因，后端把事实与判断依据一起返回。
  */
 export interface AccountBackfillInfo {
+  reason?: string;
+  consecutive_failures?: number;
+  last_filled_at?: number;
   /** native = 日志文件；docker = docker logs；systemd = journal */
   mode: 'native' | 'docker' | 'systemd';
   /** native 是文件路径，docker 是容器名，systemd 是 unit 名 */
@@ -1529,7 +1599,7 @@ export interface AccountBackfillInfo {
   parsed: number;
   /** 成功回填到本地请求记录的行数 */
   filled: number;
-  /** 采集抛出的异常原文（空 = 没有异常） */
+  /** 采集异常类型，空串表示没有异常。 */
   error: string;
   /** native: 日志文件是否存在；docker: 能否操作 docker */
   exists: boolean;

@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -120,6 +123,81 @@ class MarkerCommitTest(unittest.TestCase):
         self.assertEqual(self._marker(), NEW_ID, '重建成功后没把上游标识落盘')
         self.assertIn('上游标识已同步', self.rep.text())
 
+    def test_partial_sync_is_retryable_and_never_marks_success(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        compose = self.up / 'docker-compose.yml'
+        custom = b'services: {}\r\n# keep this network\r\n'
+        compose.write_bytes(custom)
+        old_files = set(self.up.iterdir())
+        replace = self.mod.os.replace
+
+        def full_disk(src, dst):
+            if Path(dst) == self.up / 'VERSION.txt':
+                raise OSError('disk full')
+            return replace(src, dst)
+
+        with mock.patch.object(self.mod.os, 'replace', side_effect=full_disk):
+            with self.assertRaisesRegex(RuntimeError, r'VERSION\.txt'):
+                self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(self._marker(), OLD_ID)
+        self.assertEqual((self.up / 'VERSION.txt').read_bytes(), b'old\n')
+        self.assertEqual(compose.read_bytes(), custom)
+        self.assertEqual(set(self.up.iterdir()), old_files)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self._marker(), NEW_ID)
+        self.assertEqual((self.up / 'VERSION.txt').read_bytes(), b'new\n')
+        self.assertEqual(compose.read_bytes(), custom)
+        self.mod.update_upstream(self.rep)
+        rebuild.assert_called_once()
+
+    def test_source_id_with_missing_compose_is_incomplete(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        (self.bundle / 'docker-compose.yml').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'docker-compose.yml'):
+            self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(self._marker(), OLD_ID)
+
+    def test_sync_does_not_follow_script_directory_into_user_data(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        data = self.up / 'data'
+        data.mkdir()
+        (data / 'helper.py').write_bytes(b'preserve')
+        (self.bundle / 'scripts').mkdir()
+        (self.bundle / 'scripts' / 'helper.py').write_bytes(b'new')
+        try:
+            (self.up / 'scripts').symlink_to(data, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'无法在临时目录创建链接 {exc}')
+        with self.assertRaisesRegex(RuntimeError, 'helper.py'):
+            self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual((data / 'helper.py').read_bytes(), b'preserve')
+        self.assertEqual(self._marker(), OLD_ID)
+
+    def test_unreadable_user_compose_never_overwritten(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        compose = self.up / 'docker-compose.yml'
+        compose.write_bytes(b'services: {}\n# custom\n')
+        read = Path.read_bytes
+
+        def deny(path, *args, **kwargs):
+            if path == compose:
+                raise PermissionError('read denied')
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'read_bytes', deny):
+            with self.assertRaisesRegex(RuntimeError, 'docker-compose.yml'):
+                self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(compose.read_bytes(), b'services: {}\n# custom\n')
+        self.assertEqual(self._marker(), OLD_ID)
+
     def test_marker_kept_when_rebuild_raises(self) -> None:
         """构建失败（IO 打满 / 被重启打断）时标识保持旧值，交给界面提示不一致。"""
         def boom(rep):
@@ -167,9 +245,11 @@ class MarkerCommitTest(unittest.TestCase):
 
     def test_marker_write_failure_is_reported(self) -> None:
         """标记写不进去要单独报错（issue #240：目录不是持久化挂载 / 无写权限）。"""
-        with mock.patch.object(Path, 'write_text', side_effect=OSError('read-only')):
+        with mock.patch.object(self.mod.os, 'replace', side_effect=OSError('read-only')):
             ok = self.mod._write_upstream_marker(self.bundle, self.rep)
         self.assertFalse(ok)
+        self.assertEqual(self._marker(), OLD_ID)
+        self.assertFalse(list(self.up.glob('.wb-sync-*')))
         self.assertIn('上游标识写入失败', self.rep.levels('error'))
 
     def test_marker_missing_in_package_is_tolerated(self) -> None:
@@ -212,6 +292,62 @@ class RebuildResultTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def _stage_release(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.mod.UPSTREAM_DIR = root / 'installed'
+        for directory, version in ((self.mod.UPSTREAM_DIR, OLD_ID), (root / 'upstream', NEW_ID)):
+            directory.mkdir()
+            (directory / 'docker-compose.yml').write_bytes(b'services: {}\n')
+            (directory / '.upstream-id').write_text(version, encoding='utf-8')
+        self.mod.WB2API_MODE = 'docker'
+        self.mod.STATUS_FILE = root / 'update-status.json'
+        self.mod._release_root = mock.Mock(return_value=(root, {}))
+        self.mod._clear_version_cache = mock.Mock()
+        self.mod.update_manager = mock.Mock()
+
+    def test_unconfirmed_start_leaves_previous_marker_and_retry_rebuilds(self) -> None:
+        self._patch(ids=('old', 'crashed', 'crashed', 'running'))
+        self._stage_release()
+        self.mod.wait_upstream_ready.side_effect = [False, True]
+        with self.assertRaisesRegex(RuntimeError, '启动'):
+            self.mod.update_upstream(self.rep)
+        self.assertEqual(self.mod._upstream_marker(self.mod.UPSTREAM_DIR), OLD_ID)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self.mod._upstream_marker(self.mod.UPSTREAM_DIR), NEW_ID)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(len(self.run_calls), 2)
+
+    def test_failed_start_cannot_finish_successfully_or_rebuild_twice(self) -> None:
+        self._patch(ids=('old', 'crashed', 'crashed', 'crashed-again'))
+        self._stage_release()
+        self.mod.wait_upstream_ready.return_value = False
+        for target in ('both', 'upstream'):
+            with self.subTest(target=target), mock.patch.object(sys, 'argv', ['update.py', '--target', target]):
+                self.assertEqual(self.mod.main(), 1)
+                state = json.loads(self.mod.STATUS_FILE.read_text(encoding='utf-8'))
+                self.assertFalse(state['ok'])
+                self.assertFalse(state['running'])
+                self.assertEqual(self.mod._upstream_marker(self.mod.UPSTREAM_DIR), OLD_ID)
+        self.mod.update_manager.assert_not_called()
+        self.assertEqual(len(self.run_calls), 2)
+
+    def test_skipped_rebuild_still_allows_manager_update(self) -> None:
+        self._patch(persisted=False)
+        self._stage_release()
+        for reason in ('没有 Docker 权限', ''):  # 第二轮检查账号目录没有持久化的情形。
+            self.mod._docker_unusable_hint.return_value = reason
+            self.mod.update_manager.reset_mock()
+            with self.subTest(reason=reason), mock.patch.object(sys, 'argv', ['update.py', '--target', 'both']):
+                # 管理端仍可升级，但明确要求更新两者时不能把跳过上游报成成功。
+                self.assertEqual(self.mod.main(), 1)
+                state = json.loads(self.mod.STATUS_FILE.read_text(encoding='utf-8'))
+                self.assertFalse(state['ok'])
+                self.assertTrue(state['upstream_pending'])
+                self.assertEqual(self.mod._upstream_marker(self.mod.UPSTREAM_DIR), OLD_ID)
+                self.mod.update_manager.assert_called_once()
+        self.mod.wait_upstream_ready.assert_not_called()
+        self.assertEqual(self.run_calls, [])
+
     def test_success_returns_true(self) -> None:
         self._patch()
         self.assertTrue(self.mod.rebuild_upstream(self.rep))
@@ -234,6 +370,81 @@ class RebuildResultTest(unittest.TestCase):
         """读不到容器 ID 时不能把成功的重建判成失败（会白落一次标记）。"""
         self._patch(ids=('', ''))
         self.assertTrue(self.mod.rebuild_upstream(self.rep))
+
+
+class GatewayReadinessTest(unittest.TestCase):
+    """#623 进程是否已启动与账号池能否立即接单是两个不同的判断。"""
+
+    def setUp(self) -> None:
+        self.mod = _load()
+        self.rep = _Rep()
+        self.enterContext(mock.patch.object(self.mod.time, 'sleep'))
+
+    def test_health_requires_gateway_response_without_redirect(self) -> None:
+        live = b'{"service":"workbuddy2api","healthy":1,"total":2}'
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                status, service, body = self.server.fixture
+                if self.path == '/landing':
+                    status, service, body = 200, 'workbuddy2api', live
+                self.send_response(status)
+                if status == 302:
+                    self.send_header('Location', '/landing')
+                if service:
+                    self.send_header('X-Service', service)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/healthz'
+                for status, service, body, expected in [
+                    (200, 'workbuddy2api', live, 200),
+                    (200, '', b'{"healthy":1,"total":2}', 200),
+                    (503, 'workbuddy2api', b'{"service":"workbuddy2api","total":0,"healthy":0}', 503),
+                    (503, '', live, 503),  # 反代可能移除 X-Service，在途占满时仍有 healthy 账号。
+                    (503, '', b'{"healthy":0,"total":0}', None),
+                    (503, '', b'{"error":"unavailable"}', None),
+                    (503, 'workbuddy2api', b'{"service":"workbuddy2api","healthy":3,"total":2}', None),
+                    (503, 'workbuddy2api', b'{"service":"workbuddy2api","healthy":false,"total":0}', None),
+                    (200, '', b'<html>Login</html>', None),
+                    (200, 'another-service', live, None),
+                    (200, '', b'{"service":"other","healthy":1,"total":2}', None),
+                    (200, '', b'{"healthy":0,"healthy":1,"total":2}', None),
+                    (200, '', live + b' ' * 4096, None),
+                    (302, '', b'', None),
+                    (502, 'workbuddy2api', live, None),
+                ]:
+                    with self.subTest(status=status, service=service, body=body[:80]):
+                        server.fixture = status, service, body
+                        self.assertEqual(self.mod.wait_health(url, 1, self.rep), expected)
+                self.assertNotIn('/landing', seen)
+            finally:
+                server.shutdown()
+                thread.join(3)
+
+    def test_probe_failure_retries_then_stops_without_sensitive_details(self) -> None:
+        opener = mock.Mock()
+        opener.open.side_effect = [ConnectionRefusedError('private-id'), TimeoutError('private-id')]
+        with mock.patch.object(self.mod, '_probe_opener', return_value=opener):
+            self.assertFalse(self.mod.wait_health('http://localhost/healthz', 2, self.rep))
+        self.assertEqual(opener.open.call_count, 2)
+        self.assertNotIn('private-id', self.rep.text())
+
+    def test_started_but_unservable_is_not_a_startup_failure(self) -> None:
+        with mock.patch.object(self.mod, 'wait_health', return_value=503):
+            self.assertTrue(self.mod.wait_upstream_ready(self.rep))
+        self.assertIn('无法接单', self.rep.levels('warn'))
+        self.assertNotIn('上游已就绪', self.rep.text())
 
 
 class BuildResourceWarningTest(unittest.TestCase):

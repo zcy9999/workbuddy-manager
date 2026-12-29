@@ -28,6 +28,8 @@ from . import wb2api
 
 # docker --timestamps 前缀
 _DOCKER_TS = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$', re.S)
+# 原生上游和重定向到文件的 systemd 服务使用 Go log 默认的本地日期/时钟。
+_GO_TS = re.compile(r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+')
 
 _KINDS = 'travel|activity|checkin|keepalive|user-resource'
 
@@ -140,6 +142,39 @@ KIND_LABELS = {
 # 明确表示「什么都没做，也不算失败」的前缀
 _SKIP_MARKERS = ('skip', 'skipped')
 
+# 旅行巡检只记录阶段、原因和可选的状态码。上游原文也会进入数据库和结果列的
+# 提示框，因此必须在计算积分和入库之前校验整行，不能只在翻译时处理。
+_TRAVEL_STAGES = {
+    'info': '猫咪档案', 'status': '行程状态', 'config': '旅行配置',
+    'depart': '派出结果', 'claim': '领奖结果',
+}
+_TRAVEL_REASONS = {
+    'invalid_reply': '无法识别响应',
+    'network': '网络请求失败',
+    'session_changed': '账号或会话已变更',
+    'stale': '收到缓存响应',
+    'mismatch': '行程与猫咪档案不符',
+    'denied': '上游拒绝了请求',
+    'paused': '上游要求暂停',
+    'unavailable': '当前不可用',
+    'setup': '请在官方服务核对协议和领养状态',
+    'upstream': '上游请求失败',
+}
+_TRAVEL_SKIP_PREFIX = re.compile(r'skip\s*\(\s*travel\b', re.I)
+_TRAVEL_SKIP = re.compile(
+    rf'skip \(travel stage=({"|".join(_TRAVEL_STAGES)}) reason=({"|".join(_TRAVEL_REASONS)})'
+    r'(?: http=([1-5][0-9]{2}))?(?: code=([0-9]{1,8}(?:-[0-9]{1,4})?))?\)'
+)
+
+
+def _safe_travel_skip(message: str) -> str:
+    if message in _MESSAGE_EXACT or _TRAVEL_SKIP.fullmatch(message):
+        return message
+    if re.search(r'\bstage=(?:depart|claim)\b', message, re.I):
+        return 'skip (travel result unconfirmed)'
+    return 'skip (travel status unconfirmed)'
+
+
 _POLL_SECONDS = 45
 
 
@@ -151,8 +186,7 @@ def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str)
         'level': level,
         'credits': credits,
         'message': message,
-        # 同一条容器日志行的时间戳精确到纳秒，配合内容即可唯一标识，
-        # 因此反复采集不会重复入库
+        # 保留旧版键用于升级去重，采集器入库前再加来源维度。
         'dedup_key': hashlib.sha1(f'{ts}|{kind}|{uid}|{message}'.encode('utf-8')).hexdigest(),
     }
 
@@ -311,6 +345,22 @@ def parse_line(line: str) -> dict | None:
         body = m_ts.group(2)
     else:
         body = raw
+        local_ts = _GO_TS.match(raw)
+        if local_ts:
+            try:
+                ts = int(datetime.strptime(local_ts.group(1), '%Y/%m/%d %H:%M:%S').timestamp())
+            except (ValueError, OverflowError, OSError):
+                pass  # 不使用采集时间替代，避免把旧记录当作新故障。
+
+    # 先收窄旅行诊断，避免尾部意外附带的脚本日志或 reward 字段被当成另一项任务。
+    if 'travel' in body and _TRAVEL_SKIP_PREFIX.search(body):
+        m = _TASK_LINE.search(body)
+        if m and m.group(2) == 'travel' and _TRAVEL_SKIP_PREFIX.match(m.group(4)):
+            uid = _normalize_uid(m.group(3))
+            if uid:
+                message = _safe_travel_skip(m.group(4).strip())
+                credits, level = _classify(message, m.group(1))
+                return _event(ts, 'travel', uid, level, credits, message)
 
     # 脚本类任务（开学季 / 夜猫）：`<kind>: ok (...)` 与 `WARN: <kind> (...): err`
     # 先判——它们的 kind 不在 _KINDS 里，不会被下面的形态误吞；
@@ -407,7 +457,8 @@ def strip_docker_ts(line: str) -> str:
 # 不动数据库里存的原文——排查问题时要能看到上游原话。
 #   (匹配文本, 中文模板)  模板里的 {n} 会被捕获组依次填充
 _MESSAGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r'claim ok record=(\d+) reward=(\d+)'), '领奖成功：第 {0} 次行程，获得 {1} 积分'),
+    # record 是上游行程 ID，不能当作账号累计旅行次数。
+    (re.compile(r'claim ok record=(\d+) reward=(\d+)'), '行程 {0} 领奖成功，获得 {1} 积分'),
     (re.compile(r'adopt ok \(\+(\d+) credits?\)'), '领养成功：获得 {0} 积分'),
     (re.compile(r'depart ok location=(\d+)'), '已派出旅行（目的地 {0}）'),
     (re.compile(r'claim skipped \(arrived but no record_id\)'), '领奖跳过：已到站但无记录 ID'),
@@ -457,6 +508,12 @@ _MESSAGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 _MESSAGE_EXACT = {
     'checkin ok code=0': '签到成功',
     'keepalive ok': '令牌保活成功',
+    'skip (buddy setup required)': '请在官方服务确认协议并完成领养后再开启旅行',
+    'skip (travel unavailable)': '旅行未开放或目的地不可用',
+    'skip (travel status unconfirmed)': '无法确认旅行状态，已跳过',
+    'skip (travel request paused)': '上游限制了旅行请求，已暂停',
+    'skip (travel result unconfirmed)': '未能确认本次旅行操作结果，请在官方服务核实',
+    'skip (traveling record=0)': '跳过：旅行进行中',
     'buddy-info': '获取 Buddy 信息失败',
     'agreement': '签署协议失败',
     'adopt': '领养失败',
@@ -508,6 +565,19 @@ def translate_message(message: str) -> str:
     raw = (message or '').strip()
     if not raw:
         return raw
+
+    if _TRAVEL_SKIP_PREFIX.match(raw):
+        raw = _safe_travel_skip(raw)
+        match = _TRAVEL_SKIP.fullmatch(raw)
+        if match:
+            stage, reason, http, code = match.groups()
+            label, detail = _TRAVEL_STAGES[stage], _TRAVEL_REASONS[reason]
+            if stage == 'config' and reason == 'unavailable':
+                detail = _MESSAGE_EXACT['skip (travel unavailable)']
+            codes = (f' · HTTP {http}' if http else '') + (f' · code={code}' if code else '')
+            if stage in ('depart', 'claim'):
+                return f'{label}未确认 · {detail}。请先核对，避免重复操作{codes}'
+            return f'{label} · {detail}，已跳过{codes}'
 
     # 被截断时先剥掉标记，翻完再补回；否则标记里的中文会干扰判断
     m_trunc = _TRUNC_RE.match(raw)
@@ -583,37 +653,48 @@ async def _read_logs(name: str | None, limit: int) -> list[str]:
 
 async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     """读一次所有上游容器的日志并入库，返回 (解析到的任务行数, 新增条数)。"""
+    from . import accountrisk
+
     auth_dir_by_container: dict[str, Path | None] = {}
     for upstream in upstreamsvc.list_upstreams(include_default=False):
         cname = str(upstream.get('container') or '').strip()
         raw_dir = str(upstream.get('auth_dir') or '').strip()
-        if cname and cname not in auth_dir_by_container:
-            auth_dir_by_container[cname] = Path(raw_dir) if raw_dir else None
+        if cname:
+            directory = Path(raw_dir).resolve() if raw_dir else None
+            if auth_dir_by_container.setdefault(cname, directory) != directory:
+                # 多个目录登记了同一个容器，不能任选一组触发暂停。
+                auth_dir_by_container[cname] = None
 
-    grouped_events: list[tuple[Path | None, list[dict]]] = []
-    events: list[dict] = []
+    events: list[tuple[str, str, dict]] = []
+    keys: set[str] = set()
     for name in _log_containers():
         lines = await _read_logs(name, limit)
-        parsed = parse_lines(lines)
-        if parsed:
-            auth_dir = config.AUTH_DIR if name is None else auth_dir_by_container.get(name)
-            grouped_events.append((auth_dir, parsed))
-            events.extend(parsed)
+        auth_dir = config.AUTH_DIR if name is None else auth_dir_by_container.get(name)
+        scope = accountrisk.scope_of(auth_dir) if auth_dir else ''
+        source = scope or f'container:{name}'
+        for event in parse_lines(lines):
+            old_key = event['dedup_key']
+            key = hashlib.sha256(f'{source}\0{old_key}'.encode()).hexdigest()
+            keys.update((key, old_key))
+            events.append((scope, key, event))
     if not events:
         return 0, 0
     # 先算出「这一批里哪些是新增行」，只把新增行交给预警分类器（issue #405）：
     # 否则容器日志尾部 3000 行里的历史失败/重试行每 30 秒被重放一次，
     # 用户确认或删除记录后，下一轮又会原样重建。
-    keys = [str(e.get('dedup_key') or '') for e in events]
-    known = await asyncio.to_thread(db.existing_task_log_keys, keys)
-    fresh_keys = {k for k in keys if k and k not in known}
-    added = await asyncio.to_thread(db.add_task_logs, events)
-    from . import accountrisk
-    for auth_dir, parsed in grouped_events:
-        fresh = [e for e in parsed
-                 if str(e.get('dedup_key') or '') in fresh_keys]
-        if fresh:
-            await accountrisk.handle_tasks(fresh, directory=auth_dir)
+    known = await asyncio.to_thread(db.existing_task_log_keys, list(keys))
+    inserts, grouped = [], {}
+    for scope, key, event in events:
+        # 旧版行无法确认来源，但不能在升级后重复计入收益或重放暂停。
+        if event['dedup_key'] in known or key in known:
+            continue
+        known.add(key)
+        inserts.append({**event, 'scope': scope, 'dedup_key': key})
+        if scope:
+            grouped.setdefault(scope, []).append(event)
+    added = await asyncio.to_thread(db.add_task_logs, inserts)
+    for scope, fresh in grouped.items():
+        await accountrisk.handle_tasks(fresh, directory=Path(scope))
     return len(events), added
 
 
@@ -628,7 +709,8 @@ async def _loop() -> None:
                 'error': '',
             })
         except Exception as exc:  # noqa: BLE001
-            _last.update({'at': int(time.time()), 'error': str(exc)[:200]})
+            _last.update({'at': int(time.time()), 'parsed': 0, 'added': 0,
+                          'error': type(exc).__name__})
         await asyncio.sleep(_POLL_SECONDS)
 
 

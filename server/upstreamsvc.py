@@ -19,10 +19,13 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import anyio
 
 from . import config, db
 
@@ -35,6 +38,10 @@ MAX_NAME = 64
 MAX_NOTE = 200
 MAX_URL = 500
 MAX_PATH = 500
+
+# 调度器维护的绑定与等待状态不属于分组配置，常规查询不读取它。
+_GROUP_COLUMNS = ('id, name, base_url, api_key, note, enabled, auth_dir, container, '
+                  'local_single_account, local_expiring_first, created_at, updated_at')
 
 
 class UpstreamUnavailable(Exception):
@@ -101,7 +108,7 @@ def normalize_container(value: object) -> str:
 
 
 def _row_to_dict(row) -> dict:
-    return {
+    group = {
         'id': int(row['id']),
         'name': str(row['name']),
         'base_url': str(row['base_url']),
@@ -114,6 +121,11 @@ def _row_to_dict(row) -> dict:
         'updated_at': row['updated_at'],
         'is_default': False,
     }
+    # 默认实例地址或账号目录也可能在重启时改变，不能只相信历史配置位。
+    local = (row['local_single_account'] == 1 or row['local_expiring_first'] == 1) and uses_local_group_pool(group)
+    group['local_single_account'] = local and row['local_single_account'] == 1
+    group['local_expiring_first'] = local and row['local_expiring_first'] == 1
+    return group
 
 
 def default_upstream() -> dict:
@@ -125,6 +137,8 @@ def default_upstream() -> dict:
         'api_key': config.upstream_api_key(),
         'note': '来自 WB2API_BASE 与上游 config.json（未配置多上游时使用的接入点）',
         'enabled': True,
+        'local_single_account': False,
+        'local_expiring_first': False,
         # 默认分组的账号目录即部署时的 WB_AUTH_DIR —— 只读展示，不由界面修改
         # （改了它只会让面板与上游看到两个目录，属于配置漂移而不是功能）。
         'auth_dir': str(config.AUTH_DIR),
@@ -140,7 +154,7 @@ def get_upstream(upstream_id: object) -> dict | None:
         uid = int(upstream_id)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    row = db.query_one('SELECT * FROM upstreams WHERE id = ?', (uid,))
+    row = db.query_one(f'SELECT {_GROUP_COLUMNS} FROM upstreams WHERE id = ?', (uid,))
     return _row_to_dict(row) if row else None
 
 
@@ -153,27 +167,40 @@ def list_upstreams(*, include_default: bool = True) -> list[dict]:
     out: list[dict] = []
     if include_default:
         out.append(default_upstream())
-    for row in db.query('SELECT * FROM upstreams ORDER BY id ASC'):
+    for row in db.query(f'SELECT {_GROUP_COLUMNS} FROM upstreams ORDER BY id ASC'):
         out.append(_row_to_dict(row))
     return out
 
 
+def _local_pool_option(value: object, group: dict, name: str) -> int:
+    if type(value) is not bool:
+        raise ValueError(f'{name}开关必须是布尔值')
+    if value and not uses_local_group_pool(group):
+        raise ValueError(f'仅与默认上游地址相同且使用独立账号目录的分组可启用{name}')
+    return int(value)
+
+
 def create_upstream(name: object, base_url: object, api_key: object = '',
                     note: object = '', enabled: object = True,
-                    auth_dir: object = '', container: object = '') -> dict:
+                    auth_dir: object = '', container: object = '',
+                    local_single_account: object = False, local_expiring_first: object = False) -> dict:
     nm = _clean(name, MAX_NAME)
     if not nm:
         raise ValueError('上游名称不能为空')
     url = normalize_base_url(base_url)
+    directory = normalize_auth_dir(auth_dir)
+    group = {'base_url': url, 'auth_dir': directory}
+    single = _local_pool_option(local_single_account, group, '固定接单')
+    expiring = _local_pool_option(local_expiring_first, group, '临期积分优先')
     now = int(time.time())
     uid = db.execute(
         'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
-        'created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'local_single_account, local_expiring_first, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (nm, url, _clean(api_key, MAX_URL), _clean(note, MAX_NOTE),
-         1 if enabled else 0, normalize_auth_dir(auth_dir), normalize_container(container),
+         1 if enabled else 0, directory, normalize_container(container), single, expiring,
          now, now),
     )
-    row = db.query_one('SELECT * FROM upstreams WHERE id = ?', (uid,))
+    row = db.query_one(f'SELECT {_GROUP_COLUMNS} FROM upstreams WHERE id = ?', (uid,))
     return _row_to_dict(row)
 
 
@@ -183,9 +210,17 @@ def update_upstream(upstream_id: object, patch: dict) -> dict | None:
     与 keysvc.update_key 同口径——`'key' in patch` 判定而不是真值判定，
     这样「把 api_key 清空」是能生效的动作，而不是被 `or` 吞掉的空操作。
     """
-    current = get_upstream(upstream_id)
-    if current is None:
-        return None
+    # 配置校验和写入共用数据库锁，防止并发 PATCH 依据旧目录启用开关。
+    with db._lock:
+        current = get_upstream(upstream_id)
+        if current is None:
+            return None
+        return _update_group(current, patch)
+
+
+def _update_group(current: dict, patch: dict) -> dict | None:
+    if 'local_pin_state' in patch:
+        raise ValueError('固定接单的运行状态不能直接修改')
     fields: dict[str, object] = {}
     if 'name' in patch:
         nm = _clean(patch['name'], MAX_NAME)
@@ -204,8 +239,24 @@ def update_upstream(upstream_id: object, patch: dict) -> dict | None:
         fields['auth_dir'] = normalize_auth_dir(patch['auth_dir'])
     if 'container' in patch:
         fields['container'] = normalize_container(patch['container'])
+    changed = any(k in fields and fields[k] != current[k] for k in ('base_url', 'auth_dir'))
+    if 'local_single_account' in patch or changed:
+        # 地址/目录变化时，新池必须明确选择是否开启。原池绑定与配置在同一条
+        # UPDATE 内一起清理。普通改名、重复保存开关均不打断正在执行的等待。
+        single = _local_pool_option(patch.get('local_single_account', False), {**current, **fields}, '固定接单')
+        fields['local_single_account'] = single
+        if changed or not single or not current['local_single_account']:
+            fields['local_pin_state'] = '{}'
+    if 'local_expiring_first' in patch or changed:
+        fields['local_expiring_first'] = _local_pool_option(
+            patch.get('local_expiring_first', False), {**current, **fields}, '临期积分优先')
     if fields:
         fields['updated_at'] = int(time.time())
+        # 分组 id 不随目录或实例改绑而改变。仅在来源真正变化时截断旧池的短 UID
+        # 归属，避免更名、末尾斜杠或 localhost 等价写法影响账号流水。
+        if changed and (not _same_dir(fields.get('auth_dir', current['auth_dir']), current['auth_dir'])
+                        or not _same_base(fields.get('base_url', current['base_url']), current['base_url'])):
+            fields['account_rebound_at'] = fields['updated_at']
         assignments = ', '.join(f'{k} = ?' for k in fields)
         db.execute(f'UPDATE upstreams SET {assignments} WHERE id = ?',
                    (*fields.values(), current['id']))
@@ -377,16 +428,51 @@ def forward_api_key(upstream: dict | None) -> str:
     return ''
 
 
-async def probe(upstream: dict) -> tuple[bool, str]:
+def _gateway_receipt(status: int, service: str, body: bytearray) -> bool:
+    """与独立更新器的 _gateway_health 同口径，兼容旧版只带计数的 HTTP 200。"""
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError
+        return values
+
+    try:
+        data = json.loads(body, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or service != 'workbuddy2api':
+        return False
+    healthy, total = data.get('healthy'), data.get('total')
+    if type(healthy) is not int or type(total) is not int or not 0 <= healthy <= total:
+        return False
+    return (status == 200 and 'service' not in data) or data.get('service') == 'workbuddy2api'
+
+
+async def probe(upstream: dict, *, timeout: int = 10, connect: int = 3) -> tuple[bool, str]:
     """探测某个上游是否可达（走它的 /healthz，与部署探活同一条判据）。"""
     base = str(upstream.get('base_url') or '')
     if not base:
         return False, '上游地址为空'
     try:
-        async with config.http_client(10, connect=3) as client:
-            resp = await client.get(f'{base}/healthz')
-        if resp.status_code == 200:
-            return True, '上游可达'
-        return False, f'上游返回 {resp.status_code}'
+        with anyio.fail_after(timeout):
+            async with config.http_client(timeout, connect=connect) as client:
+                async with client.stream('GET', f'{base}/healthz', follow_redirects=False,
+                                         headers={'Accept-Encoding': 'identity'}) as resp:
+                    status = resp.status_code
+                    if status not in (200, 503):
+                        return False, f'上游返回 {status}'
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes(chunk_size=4097):
+                        body.extend(chunk)
+                        if len(body) > 4096:
+                            return False, '健康检查响应过长，请核对上游地址'
+                    service = resp.headers.get('X-Service', 'workbuddy2api')
+        if not _gateway_receipt(status, service, body):
+            return False, f'上游返回 {status}，未能确认网关身份，请核对地址和反向代理'
+        if status == 503:
+            return False, '网关可达，但暂时无法接单（503），请检查账号池状态'
+        return True, '上游可达'
+    except TimeoutError:
+        return False, '上游健康检查超时'
     except Exception as exc:                     # noqa: BLE001 —— 探测失败原因原样返回给界面
         return False, f'无法连接：{exc}'

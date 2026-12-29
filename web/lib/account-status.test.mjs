@@ -24,12 +24,14 @@
  */
 import {
   AVAILABILITY_GROUPS,
+  accountBalance,
   accountGroups,
   accountKey,
   availabilityGroup,
   availabilityGroupLabelKey,
   availabilityOf,
   canCheckin,
+  creditMatchesAccount,
   degradedCount,
   interleave,
   isLongIdle,
@@ -38,6 +40,8 @@ import {
   poolTotals,
   rateLimitedModels,
   tagGroup,
+  upstreamStatusIssue,
+  withCreditStatus,
 } from './account-status.ts';
 
 let failed = 0;
@@ -79,6 +83,70 @@ const group = (id, name, authDir) => ({
 });
 
 console.log('mergePoolStatus / availabilityOf：上游状态取不到时**不能**判成「不在池里」');
+for (const [code, label] of [
+  ['unauthorized', 'upstreamUnauthorized'], ['not_found', 'upstreamNotFound'],
+  ['unreachable', 'upstreamUnreachable'], ['timeout', 'upstreamTimeout'],
+  ['unavailable', 'upstreamUnavailable'], ['invalid_response', 'upstreamInvalidResponse'],
+  ['incomplete', 'upstreamIncomplete'], ['__proto__', 'upstreamStatusFailed'],
+  ['untrusted text', 'upstreamStatusFailed'],
+]) {
+  check('上游错误只映射固定类别 ' + code,
+    upstreamStatusIssue({connected: false, status_error: code, error: 'private-message'}, []),
+    'accounts.' + label);
+}
+for (const partial of [
+  status(['u1'], {status_error: 'incomplete', total: 2}),
+  status(['u1'], {total: 2}),
+  status(['u1'], {total: 0}),
+  {connected: true, accounts: [{uid: 'u1'}, {}]},
+]) {
+  const rows = mergePoolStatus([acct('a.json', 'u1'), acct('b.json', 'u2')], partial);
+  check('部分状态仍能识别现有账号，未列出账号保留未知',
+    [upstreamStatusIssue(partial, rows), ...rows.map(availabilityOf)],
+    ['accounts.upstreamIncomplete', 'online', 'unknown']);
+}
+check('明确空池不触发状态警告', upstreamStatusIssue(status([]), []), null);
+for (const invalid of [
+  null, {uid: ' u1 '}, {uid: null, UID: 'u1'}, {uid: 'u1', UID: 'u2'},
+  {uid: 'u1', realm: ' cn '}, {uid: 'u1', realm: 'cn', Realm: 'global'},
+  ...['90', null, true, 1.5, -1, 253402300800].map(refresh_succeeded_at => ({uid: 'u1', refresh_succeeded_at})),
+]) {
+  const partial = {connected: true, accounts: [invalid]};
+  const rows = mergePoolStatus([acct('a.json', 'u1', {refresh_succeeded_at: 100})], partial);
+  check('无法核对身份或刷新时间时保持未知 ' + JSON.stringify(invalid),
+    [upstreamStatusIssue(partial, rows), availabilityOf(rows[0])], ['accounts.upstreamIncomplete', 'unknown']);
+}
+for (const stamp of [90, 110]) {
+  const row = mergePoolStatus([acct('a.json', 'u1', {refresh_succeeded_at: 100})], {
+    connected: true,
+    accounts: [{uid: 'u1', refresh_succeeded_at: stamp, disabled: true, disabled_reason: '登录已失效'}],
+  })[0];
+  check('两端登录时间不一致时忽略旧状态 ' + stamp,
+    [availabilityOf(row), row.poolUnknown, Boolean(row.disabled), Boolean(row.disabled_reason)],
+    ['unknown', true, false, false]);
+  const snapshot = acct('a.json', 'u1', {
+    refresh_succeeded_at: 100, in_pool: true, credits: 12, account_revision: 'old',
+  });
+  const outOfSync = mergePoolStatus([snapshot], {
+    connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: stamp}],
+  })[0];
+  check('文件与网关会话不一致时不展示任何旧余额 ' + stamp,
+    [accountBalance(outOfSync, {}), accountBalance(outOfSync, {u1: 95}),
+      creditMatchesAccount(outOfSync, {account_revision: 'old'}), canCheckin(outOfSync, 'single')],
+    [null, null, false, false]);
+  const recovered = mergePoolStatus([outOfSync], {
+    connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 100, healthy: true}],
+  })[0];
+  check('恢复后不残留错配标记 ' + stamp,
+    [availabilityOf(recovered), Boolean(recovered.poolSessionMismatch), accountBalance(recovered, {u1: 95})],
+    ['online', false, 95]);
+}
+check('网关暂不可达与已确认错配分开处理，独立的余额仍可查看',
+  accountBalance(mergePoolStatus([acct('a.json', 'u1')], null)[0], {u1: 17}), 17);
+check('相同登录时间可正常合并状态', mergePoolStatus(
+  [acct('a.json', 'u1', {refresh_succeeded_at: 100})],
+  {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 100, healthy: true}]},
+)[0].healthy, true);
 check(
   '上游连不上（connected: false）→ 标 poolUnknown',
   mergePoolStatus([acct('a.json', 'u1')], {connected: false})[0].poolUnknown,
@@ -100,8 +168,48 @@ check(
   'notLoaded',
 );
 console.log('签到资格（#581）：手动单签可用，批量仍跳过停用和不参与任务的账号');
+{
+  const active = acct('active.json', 'u1', {refresh_succeeded_at: 99, account_revision: 'A'});
+  const paused = acct('other.json.disabled', 'u1', {disabled_by_panel: true,
+    refresh_succeeded_at: 82, auth_status: 'token_revoked', disabled: true});
+  const rows = mergePoolStatus([active, paused], {connected: true,
+    accounts: [{uid: 'u1', healthy: true, refresh_succeeded_at: 99, credits: 70}]});
+  check('同 UID 的在池账号不能改变停用文件的状态或继承它的登录信息',
+    rows.map(a => [a.in_pool, availabilityOf(a), Boolean(a.poolSessionMismatch), a.auth_status]),
+    [[true, 'online', false, null], [false, 'disabledByPanel', false, 'token_revoked']]);
+  for (const [fields, allowed] of [
+    [{cooling: true, cool_reason: '6004'}, true],
+    [{disabled: true, disabled_reason: '401 token revoked'}, false],
+    [{cooling: true, cool_reason: '12153 session dead'}, false],
+    [{refresh_risk: {needs_review: true}}, false],
+    [{realm_unavailable: true}, false],
+  ]) {
+    const justDisabled = mergePoolStatus([{...active, disabled_by_panel: true, credits: 70}],
+      {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 99, ...fields}]})[0];
+    check('刚改名的文件保留明确保护，忽略普通冷却 ' + JSON.stringify(fields),
+      [justDisabled.in_pool, justDisabled.credits, Boolean(justDisabled.cooling), canCheckin(justDisabled, 'single')],
+      [false, null, false, allowed]);
+  }
+  const second = {...active, file: 'other.json', account_revision: 'B'};
+  const upstream = {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 99}]};
+  check('目录热加载时同一条记录不能让两份活动文件同时在线',
+    mergePoolStatus([active, second], upstream).map(a => [a.invalid_reason_code, a.in_pool]),
+    [['ambiguous_identity', false], ['ambiguous_identity', false]]);
+  check('会话时间可以确认唯一来源时按文件区分',
+    mergePoolStatus([active, {...second, refresh_succeeded_at: 80}], upstream).map(availabilityOf), ['online', 'unknown']);
+  const pair = [active, acct('old.json.disabled', 'u1', {disabled_by_panel: true, account_revision: 'B'})];
+  for (const order of [pair, [...pair].reverse()]) {
+    const merged = mergePoolStatus(order, status(['u1'])).sort((a, b) => a.file.localeCompare(b.file));
+    for (const [rev, expected] of [['A', [70, null]], ['B', [null, 70]], [undefined, [null, null]]]) {
+      check('重复 UID 的实时余额按文件版本匹配 ' + rev,
+        merged.map(a => accountBalance(withCreditStatus(a, {account_revision: rev}), {u1: 70}) ?? null), expected);
+    }
+  }
+}
 for (const [label, flags, single, batch] of [
   ['正常', {}, true, true],
+  ['版本关闭', {realm_unavailable: true}, false, false],
+  ['版本无法路由', {invalid_reason_code: 'realm_unavailable'}, false, false],
   ['积分冷却', {cooling: true}, true, true],
   ['上游手动停用', {manual_disabled: true}, true, false],
   ['面板改名停用', {disabled_by_panel: true, invalid_reason: '未入池', invalid_reason_code: 'panel_disabled'}, true, false],
@@ -300,6 +408,10 @@ check(
  * 催着用户去修一个他故意关掉的东西。
  */
 const ALL_TIERS = [
+  'realmUnavailable',
+  'needsRelogin',
+  'creditRestricted',
+  'riskPaused',
   'disabled',
   'disabledByPanel',
   'manualDisabled',
@@ -312,7 +424,7 @@ const ALL_TIERS = [
 ];
 
 check(
-  '9 个细分档全部归到 4 组里（没有漏掉的档位）',
+  '全部细分档归到 4 组里（没有漏掉的档位）',
   ALL_TIERS.filter((t) => !AVAILABILITY_GROUPS.includes(availabilityGroup(t))),
   [],
 );
@@ -324,6 +436,13 @@ check(
   [],
 );
 check('在线 → 可用', availabilityGroup('online'), 'usable');
+check('版本不可用 → 需处理', availabilityGroup('realmUnavailable'), 'attention');
+for (const flags of [{realm_unavailable: true}, {invalid_reason_code: 'realm_unavailable'}]) {
+  const a = acct('a.json', 'u1', {...flags, disabled: true, manual_disabled: true, needs_relogin: true});
+  check('关闭版本优先显示设置提示，保留原停用状态', [availabilityOf(a), a.disabled, a.manual_disabled],
+    ['realmUnavailable', true, true]);
+  check('上游暂时不可达也保留版本结论', availabilityOf(mergePoolStatus([a], null)[0]), 'realmUnavailable');
+}
 check('冷却中 → 冷却中', availabilityGroup('cooling'), 'cooling');
 check(
   '用户自己摘的号 → 已停用（不是「需处理」：那是他故意的，不是故障）',

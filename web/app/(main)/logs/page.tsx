@@ -3,7 +3,7 @@
 import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
-import {requestLogHint} from '@/lib/request-log-hint';
+import {requestLogDiagnosis} from '@/lib/request-log-hint';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -217,7 +217,7 @@ export default function LogsPage() {
   const {realm} = useRealm();
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestLog | null>(null);
-  const hint = detail && requestLogHint(detail.status, detail.error);
+  const diagnosis = detail && detail.status >= 400 ? requestLogDiagnosis(detail) : null;
 
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
@@ -346,12 +346,21 @@ export default function LogsPage() {
   const {
     values: backfillValues,
     errors: backfillErrors,
+    isRefreshing: checkingBackfill,
     reload: reloadBackfill,
   } = useAsyncAll(
     {backfill: isAdmin ? () => logApi.accountBackfill() : () => Promise.resolve(undefined)},
     [isAdmin],
   );
-  const backfill = backfillValues.backfill;
+  const backfill = isAdmin ? backfillValues.backfill : undefined;
+  const backfillReason = backfill?.reason;
+  const failureCount = backfill?.consecutive_failures ?? 0;
+  const lastFilled = backfill?.last_filled_at ?? 0;
+  const backfillHint = backfillReason && [
+    'starting', 'collector_error', 'collector_stalled', 'native_empty', 'native_missing',
+    'native_unreadable', 'native_unwritten', 'docker_empty', 'docker_unavailable', 'journal_empty',
+    'format_missing', 'unmatched',
+  ].includes(backfillReason) ? t(`logs.backfill.${backfillReason}`) : backfill?.hint;
 
   const logs: RequestLog[] = values.logs?.items ?? EMPTY_LOGS;
   const total = values.logs?.total ?? 0;
@@ -517,21 +526,33 @@ export default function LogsPage() {
 
       {/* 账号列一直是「未采集」时说明为什么 —— 否则用户只能看到一句
           「稍后自动回填」等下去，而它可能永远不会填上。 */}
-      {backfill?.hint && (
-        <div className="flex flex-wrap items-start gap-2 rounded-[20px] border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
-          <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1">
-            {t('logs.accountBackfillHint', {
-              mode: backfill.mode,
-              source: backfill.source,
-            })}
-            {' '}
-            {backfill.hint}
-          </span>
-          <button type="button" className="underline underline-offset-2"
+      {backfill && backfillHint && (
+        <div role="status" className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
+          <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 text-amber-700 dark:text-amber-400" />
+          <div className="space-y-1 [overflow-wrap:anywhere]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm font-medium">
+              <span>{t('logs.backfill.title')}</span>
+              {failureCount > 0 && (
+                <span className="text-xs text-amber-800 tabular-nums dark:text-amber-300">
+                  {t('logs.backfill.failures', {count: failureCount})}
+                </span>
+              )}
+            </div>
+            <p className="text-sm leading-relaxed">{backfillHint}</p>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs leading-5 text-muted-foreground">
+              <span>{t('logs.accountBackfillHint', {mode: backfill.mode, source: backfill.source})}</span>
+              {backfill.reason === 'collector_error' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(backfill.error) && (
+                <code>{backfill.error}</code>
+              )}
+              {lastFilled > 0 && <span>{t('logs.backfill.lastFilled', {time: fmtDateTime(lastFilled)})}</span>}
+            </div>
+          </div>
+          <Button type="button" size="sm" variant="outline" disabled={checkingBackfill}
+                  className="col-start-2 min-h-9 max-w-full justify-self-start rounded-full sm:col-start-3"
                   onClick={() => void reloadBackfill()}>
+            <RotateCcw aria-hidden="true" className={checkingBackfill ? 'size-3.5 motion-safe:animate-spin' : 'size-3.5'} />
             {t('logs.accountBackfillRecheck')}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -824,13 +845,43 @@ export default function LogsPage() {
           </DrawerHeader>
           {detail && (
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
-              {hint && (
-                <aside className="flex gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
-                  <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                  <div className="min-w-0 break-words">
-                    <h3 className="font-medium">{t('logs.troubleshooting')}</h3>
-                    <p>{t(hint)}</p>
+              {diagnosis && (
+                <aside className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
+                  <div className="min-w-0 flex-1 basis-56 break-words">
+                    <h3 className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
+                      {diagnosis.openingStatus
+                        ? t('logs.streamFailure', {http: diagnosis.openingStatus, status: detail.status})
+                        : `HTTP ${detail.status}`}
+                      {diagnosis.hint && <span>{t('logs.troubleshooting')}</span>}
+                    </h3>
+                    {diagnosis.hint && <p className="mt-1">{t(diagnosis.hint)}</p>}
+                    {diagnosis.retryAfter && (
+                      <p className="mt-1 font-medium tabular-nums">
+                        {t('logs.retryAfter', {seconds: diagnosis.retryAfter})}
+                      </p>
+                    )}
                   </div>
+                  <CopyButton
+                    value={diagnosis.summary}
+                    label={t('logs.copyDiagnosis')}
+                    variant="outline"
+                    size="sm"
+                    showLabel
+                    className="h-auto min-h-9 max-w-full whitespace-normal rounded-full py-1.5 text-xs text-foreground"
+                  />
+                  {/* 剪贴板被浏览器拒绝时也能手动选择脱敏信息，不必复制下面的错误原文。 */}
+                  <details className="min-w-0 basis-full">
+                    <summary className="cursor-pointer">{t('logs.viewDiagnosis')}</summary>
+                    <textarea
+                      aria-label={t('logs.viewDiagnosis')}
+                      data-vaul-no-drag
+                      readOnly
+                      rows={8}
+                      value={diagnosis.summary}
+                      className="mt-2 w-full resize-y select-text rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    />
+                  </details>
                 </aside>
               )}
               {([
