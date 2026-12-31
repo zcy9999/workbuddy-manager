@@ -22,6 +22,7 @@ function compile(path) {
   return new Function('require', 'exports', code);
 }
 const sources = {
+  '@/lib/checkin-notice': compile('lib/checkin-notice.ts'),
   '@/lib/async-state': compile('lib/async-state.ts'),
   '@/lib/use-async-data': compile('lib/use-async-data.ts'),
   '@/lib/format': compile('lib/format.ts'),
@@ -29,6 +30,7 @@ const sources = {
   '@/lib/probe-batches': compile('lib/probe-batches.ts'),
   '@/components/common/states/LoadError': compile('components/common/states/LoadError.tsx'),
   '@/components/common/accounts/CreditCountdown': compile('components/common/accounts/CreditCountdown.tsx'),
+  '@/components/common/accounts/CreditBalanceDetails': compile('components/common/accounts/CreditBalanceDetails.tsx'),
   '@/components/common/accounts/ModelProbeDialog': compile('components/common/accounts/ModelProbeDialog.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
   '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
@@ -90,7 +92,7 @@ async function mount(t, page, services) {
     '@/lib/api': {
       accountApi: {
         list: services.list, refreshCredits: services.credits, order: async () => ({order: []}),
-        checkin: services.checkin, checkinStatus: services.checkinStatus,
+        checkin: services.checkin, checkinAll: services.checkinAll, checkinStatus: services.checkinStatus,
         officialUsage: services.officialUsage, probeModels: services.probeModels,
         creditFlow: services.creditFlow,
         refresh: services.refresh, setDisabled: services.setDisabled,
@@ -226,6 +228,107 @@ const withFlow = {
   ...checkinServices,
   list: async () => ({accounts: [{...account, account_revision: flowRevision}]}),
 };
+
+const detailButton = () => document.querySelector('tbody [aria-label="accounts.creditDetails.open"]');
+test('a timed hold keeps the credit details and cooldown actions after the gateway timer was reset', async t => {
+  const timed = {...status.accounts[0], healthy: false, manual_disabled: true, cooling: false,
+    manual_reason: '手动冷却（到期 2099-12-31T23:59:59+00:00）：示例'};
+  await mount(t, 'accounts', {
+    ...withFlow, status: async () => ({...status, accounts: [timed]}),
+    credits: async () => ({credits: {[account.uid]: 70.01}, meta: {[account.uid]: {
+      account_revision: flowRevision, cached: false, credit_checked_at: 1800000000,
+      credit_breakdown: {general: 70.01, frozen: 0},
+    }}}),
+  });
+  const row = document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(row.textContent, /accounts.badgeCooling/);
+  assert.ok(row.querySelector('[title="accounts.adjustCooling"]'));
+  assert.equal(row.querySelector('[title="accounts.enableTitle"]'), null);
+  await act(async () => detailButton().click());
+  assert.match(row.textContent, /creditDetails.general70\.01/);
+});
+const detailText = () => document.querySelector('tbody aside')?.textContent;
+const verified = {
+  credit_checked_at: 1800000000,
+  credit_breakdown: {general: 1000.00000001, frozen: 3, plan_base: 900, benefit: 0,
+    plan_bonus: 100.00000001, model_exclusive: 200},
+};
+
+test('balance details preserve exact amounts and leave missing sources absent without another request', async t => {
+  let calls = 0;
+  let revision = flowRevision;
+  const heartbeat = await mount(t, 'accounts', {
+    ...withFlow,
+    list: async () => ({accounts: [{...account, account_revision: revision}]}),
+    credits: async () => {
+      calls++;
+      return {credits: {[account.uid]: 1200.00000001}, meta: {[account.uid]: {
+        cached: true, cache_age: 18, account_revision: flowRevision, ...verified,
+        expiries: [{at: 1, amount: 17}, {at: 2100000000, amount: 200}],
+      }}};
+    },
+  });
+  assert.equal(detailText(), undefined);
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /balance1,200\.00000001.*general1,000\.00000001.*frozen3/);
+  assert.match(detailText(), /plan_base900.*plan_bonus100\.00000001.*benefit0.*model_exclusive200.*exclusiveHint/);
+  assert.match(detailText(), /creditDetails.next.*creditDetails.checked/);
+  assert.doesNotMatch(detailText(), /addon|unconfirmed/);
+  assert.equal(document.querySelectorAll('tbody aside [style*="width"]').length, 3);
+  await act(async () => document.querySelector('tbody aside [aria-label="common.close"]').click());
+  assert.equal(detailText(), undefined);
+  await act(async () => detailButton().click());
+  revision = 'changed';
+  await heartbeat();
+  assert.equal(detailText(), undefined);
+  assert.equal(detailButton(), null);
+  assert.equal(calls, 1);
+});
+
+test('a verified zero and a missing breakdown stay distinct, with no made-up credits', async t => {
+  await mount(t, 'accounts', {...withFlow, credits: async () => ({
+    credits: {[account.uid]: 0}, meta: {[account.uid]: {
+      cached: false, account_revision: flowRevision, credit_checked_at: verified.credit_checked_at,
+    }},
+  })});
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /balance0.*unconfirmed.*checked/);
+  assert.doesNotMatch(detailText(), /general|frozen|plan_base|next/);
+});
+
+test('a matching account cache is historical when the current refresh fails', async t => {
+  await mount(t, 'accounts', {...withFlow,
+    list: async () => ({accounts: [{...account, ...verified, credits: 1200.00000001, account_revision: flowRevision}]}),
+    credits: async () => credit(null),
+  });
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /previous1,200\.00000001.*general1,000\.00000001/);
+  assert.doesNotMatch(document.querySelector('tbody').textContent, /accounts.live|accounts.snapshot/);
+});
+
+test('a failed refresh preserves only this session’s last confirmed amount and time', async t => {
+  let calls = 0;
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  const refresh = () => act(async () => row().querySelector('[title="accounts.refreshOneCredits"]').click());
+  await mount(t, 'accounts', {...withFlow, credits: async () => {
+    calls++;
+    return {credits: {[account.uid]: calls === 1 ? 70.01 : null}, meta: {[account.uid]: {
+      account_revision: calls === 3 ? 'replacement' : flowRevision, cached: false,
+      ...(calls === 1 ? {credit_checked_at: 1800000000, credit_breakdown: {general: 70.01}}
+        : {credit_query_failed: true}),
+    }}, failed: calls === 1 ? [] : ['unavailable']};
+  }});
+  assert.match(row().textContent, /70\.01accounts.live/);
+  await refresh();
+  assert.match(row().textContent, /70\.01accounts.creditDetails.previous/);
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /creditDetails.previous70\.01.*general70\.01.*frozenaccounts.creditDetails.notProvided/);
+  assert.doesNotMatch(row().textContent, /accounts.live|expiryTip/);
+  await refresh();
+  assert.equal(detailButton(), null);
+  assert.doesNotMatch(row().textContent, /70\.01|creditDetails.previous/);
+  assert.equal(calls, 3);
+});
 const flowData = {
   day: '2027-01-01', today: '2027-01-01', page: 1, page_size: 30, total: 3,
   income: 20, expense: 0.00000001, net: 19.99999999, ambiguous: true, missing_credit: 1,
@@ -1290,6 +1393,38 @@ test('dashboard displays only counts from compatible upstream groups using exist
   assert.deepEqual(reads, [1, 2, 3]);
   assert.match(document.body.textContent, /realm.cnassigned 1\/4/);
   assert.doesNotMatch(document.body.textContent, /assigned [234]\/4/);
+});
+
+test('a skipped preflight is neutral for single and batch check-in, actual failures still warn', async t => {
+  const notices = [];
+  const toast = Object.fromEntries(['ok', 'info', 'err', 'warn']
+    .map(level => [level, (...args) => notices.push([level, ...args])]));
+  let single = {ok: false, skipped: true, unconfirmed: true, code: -4, message: '未能确认签到活动，已跳过签到'};
+  let batch = {total: 0, succeeded: 0, already: 1, unconfirmed: 2};
+  await mount(t, 'accounts', {
+    ...checkinServices, showActions: true, toast,
+    list: async () => ({accounts: [account]}),
+    checkin: async () => single, checkinAll: async () => batch,
+  });
+  const click = name => act(async () => document.querySelector('button[title="accounts.' + name + '"]').click());
+  await click('checkin');
+  assert.deepEqual(notices.pop(), ['info', single.message]);
+  single = {ok: false, message: 'rejected'};
+  await click('checkin');
+  assert.deepEqual(notices.pop(), ['err', 'rejected']);
+  await click('checkinAllTitle');
+  assert.deepEqual(notices.pop(), ['info', 'accounts.checkinUnconfirmed', 'accounts.checkinAlreadyNote']);
+  batch = {total: 1, succeeded: 1, unconfirmed: 1};
+  await click('checkinAllTitle');
+  assert.deepEqual(notices.pop(), ['info', 'accounts.checkinUnconfirmed', 'accounts.checkinAllDoneDetail']);
+  batch = {total: 2, succeeded: 1, unconfirmed: 1};
+  await click('checkinAllTitle');
+  assert.deepEqual(notices.pop(), ['warn', 'accounts.checkinPartial',
+    'accounts.checkinPartialDetail accounts.checkinUnconfirmed']);
+  batch = {total: 1, succeeded: 1};
+  await click('checkinAllTitle');
+  assert.deepEqual(notices.pop(), ['ok', 'accounts.checkinAllDone', 'accounts.checkinAllDoneDetail']);
+  assert.deepEqual(notices, []);
 });
 
 test('empty check-in results and a credentials change drop old balances, even with a pending refresh', async t => {
